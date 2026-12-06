@@ -1,32 +1,43 @@
-try:
-    import readline
-    # macOS 的 libedit 在处理中文输入时有退格问题，这四行修复它
-    readline.parse_and_bind('set bind-tty-special-chars off')
-    readline.parse_and_bind('set input-meta on')
-    readline.parse_and_bind('set output-meta on')
-    readline.parse_and_bind('set convert-meta off')
-except ImportError:
-    pass
+# # 这里是命令行入口，负责接收用户输入、保存对话历史和显示模型回复。
+# try:
+#     import readline
+#     # 这四行用于处理某些终端输入中文时的退格问题。
+#     readline.parse_and_bind('set bind-tty-special-chars off')
+#     readline.parse_and_bind('set input-meta on')
+#     readline.parse_and_bind('set output-meta on')
+#     readline.parse_and_bind('set convert-meta off')
+# except ImportError:
+#     # 有些环境没有 readline，仍可使用 Python 自带的 input() 读入文字。
+#     pass
 
 from agent.loop import agent_loop
 
+# 直接运行 python main.py 时进入交互模式。
 if __name__ == "__main__":
     print("Agent Loop")
     print("输入问题，回车发送。输入 q 退出。\n")
+    # 每次提问都沿用这份列表，模型才能看到前面聊过的内容。
     history = []
     while True:
         try:
-            query = input("\033[36ms01 >> \033[0m")
+            # \033 开头的转义序列让终端把输入提示显示成青色，最后恢复默认颜色。
+            query = input("\033[36mm >> \033[0m")
         except (EOFError, KeyboardInterrupt):
+            # 输入流结束或用户按 Ctrl+C 时，退出外层循环。
             break
+        # strip() 去掉首尾空白，lower() 让大写 Q 也能退出。
         if query.strip().lower() in ("q", "exit", ""):
             break
+
+        # 外层循环每次接收一句用户输入，agent_loop 负责把这一轮处理完。
         history.append({"role": "user", "content": query})
         agent_loop(history)
-        # Print the model's final text response
+
+        # agent_loop 会直接更新 history。[-1] 取最后一条消息，也就是模型这轮的最终回复。
         response_content = history[-1]["content"]
         if isinstance(response_content, list):
             for block in response_content:
+                # getattr() 读取内容块的 type，缺少这个属性时返回 None。这里只打印文字块。
                 if getattr(block, "type", None) == "text":
                     print(block.text)
         print()
