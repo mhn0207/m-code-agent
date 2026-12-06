@@ -10,11 +10,36 @@
 #     # 有些环境没有 readline，仍可使用 Python 自带的 input() 读入文字。
 #     pass
 
+import logging
+from datetime import datetime
+from os import getpid
+from pathlib import Path
+
 from agent.loop import agent_loop
+
+
+def start_session_log() -> Path:
+    # 每次启动用新的文件名，方便回看之前的会话。
+    log_dir = Path(__file__).resolve().parent / "logs"
+    log_dir.mkdir(exist_ok=True)
+    started_at = datetime.now().strftime("%Y%m%d-%H%M%S-%f")
+    log_path = log_dir / f"agent-{started_at}-{getpid()}.log"
+
+    # agent.loop 里的日志会交给 agent 记录器，再由它写入文件。
+    logger = logging.getLogger("agent")
+    logger.setLevel(logging.INFO)
+    logger.propagate = False
+    handler = logging.FileHandler(log_path, encoding="utf-8", errors="backslashreplace")
+    handler.setFormatter(logging.Formatter("%(asctime)s %(message)s"))
+    logger.addHandler(handler)
+    logger.info("[会话开始]")
+    return log_path
 
 # 直接运行 python main.py 时进入交互模式。
 if __name__ == "__main__":
+    log_path = start_session_log()
     print("Agent Loop")
+    print(f"日志文件 {log_path}")
     print("输入问题，回车发送。输入 q 退出。\n")
     # 每次提问都沿用这份列表，模型才能看到前面聊过的内容。
     history = []
