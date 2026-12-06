@@ -17,4 +17,9 @@ client = Anthropic(base_url=os.getenv("ANTHROPIC_BASE_URL"))
 MODEL = os.environ["MODEL_ID"]
 
 # 系统提示词会随每次请求发给模型。os.getcwd() 取程序当前所在的目录。
-SYSTEM = f"You are a coding agent at {os.getcwd()}. Use tools to solve tasks. Act, don't explain."
+SYSTEM = (
+    f"You are a coding agent at {os.getcwd()}. Use tools to solve tasks. Act, don't explain. "
+    "Always respond to the user in Simplified Chinese, regardless of the language of their input. "
+    "Preserve code, commands, file paths, and original error messages where needed. "
+    "If a tool operation is denied, respect the decision and do not retry it through another tool or command."
+)

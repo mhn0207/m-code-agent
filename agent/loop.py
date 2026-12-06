@@ -1,6 +1,7 @@
 import logging
 
 from .config import MODEL, SYSTEM, client
+from .permissions import check_permission
 from .tools import TOOL_HANDLERS, TOOLS
 
 
@@ -35,9 +36,13 @@ def agent_loop(messages: list):
             if block.type == "tool_use":
                 # 不同工具的参数不同，按原样记录模型传来的工具名和参数。
                 logger.info("[工具调用] %s 参数=%s", block.name, block.input)
-                # 用工具名找到对应的 Python 函数。** 会把参数字典展开成命名参数，
-                # 例如把 {"command": "git status"} 传成 run_bash(command="git status")。
-                output = TOOL_HANDLERS[block.name](**block.input)
+                denial_reason = check_permission(block.name, block.input)
+                if denial_reason is None:
+                    # ** 会把参数字典展开成命名参数，例如 run_bash(command="git status")。
+                    output = TOOL_HANDLERS[block.name](**block.input)
+                else:
+                    # 拒绝也是这次工具调用的结果，后面仍用同一个调用 ID 回传。
+                    output = f"Permission denied: {denial_reason}"
                 # 日志预览前 200 个字符，下面的 content 会保存工具返回的整段文本。
                 logger.info("[工具输出预览] %s", output[:200])
                 # 用模型给出的调用 ID 标明这份结果对应哪一次工具调用。

@@ -65,7 +65,12 @@ def safe_path(path: str) -> Path:
 
 def run_read(path: str, limit: int | None = None) -> str:
     try:
-        lines = safe_path(path).read_text(encoding="utf-8").splitlines()
+        file_path = safe_path(path)
+        # 同时检查传入和解析后的文件名，在读取内容前阻止访问 .env。
+        names = (Path(path).name, file_path.name)
+        if any(name.split(":", 1)[0].rstrip(" .").casefold() == ".env" for name in names):
+            return "Error: Reading .env files is blocked"
+        lines = file_path.read_text(encoding="utf-8").splitlines()
         # 模型传了 limit，就只返回前几行。
         if limit is not None:
             lines = lines[:limit]
@@ -91,10 +96,14 @@ def run_edit(path: str, old_text: str, new_text: str) -> str:
         return "Error: old_text must not be empty"
     try:
         file_path = safe_path(path)
-        # 按原样读取换行符，替换时保留其余文字。replace 的第三个参数 1 表示只替换一次。
         text = file_path.read_bytes().decode("utf-8")
+        if "\r\n" in text and text.count("\r\n") == text.count("\n"):
+            # read_file 返回 LF。对于统一使用 CRLF 的文件，匹配词和替换内容都转成 CRLF。
+            old_text = old_text.replace("\r\n", "\n").replace("\n", "\r\n")
+            new_text = new_text.replace("\r\n", "\n").replace("\n", "\r\n")
         if old_text not in text:
             return f"Error: text not found in {path}"
+        # replace 的第三个参数 1 表示只替换第一次匹配。
         updated = text.replace(old_text, new_text, 1)
         file_path.write_bytes(updated.encode("utf-8"))
         return f"Edited {path}"
