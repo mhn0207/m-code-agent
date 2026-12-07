@@ -1,16 +1,17 @@
 # 处理一轮提问。请求模型 → 执行模型要用的工具 → 把结果发回模型 → 拿到最终回答。
 import logging
 
-from anthropic import APIStatusError
+from anthropic import APIError, APIStatusError
 
 from .compact import (
-    MAX_REACTIVE_RETRIES, TOKEN_THRESHOLD, Compaction, estimate_token_count,
+    TOKEN_THRESHOLD, Compaction, estimate_token_count,
     is_context_size_error, micro_compact, snip_compact, tool_result_budget,
 )
-from .config import MODEL, client
+from .config import FALLBACK_MODEL, MODEL, client
 from .hooks import trigger_hooks
 from .memory import MemoryStore, inject_memories, turn_dialogue
 from .prompt import get_system_prompt, update_context
+from .recovery import CONTINUATION_PROMPT, MAX_RECOVERY_RETRIES, RecoveryState, api_status, request_message
 from .tools import TOOL_HANDLERS, TOOLS
 from .tools.files import WORKDIR
 
@@ -46,7 +47,7 @@ def query_memory(instructions: str, data: str, max_tokens: int) -> str:
     return "\n".join(block.text for block in response.content if block.type == "text")
 
 
-def agent_loop(messages: list, compaction: Compaction | None = None):
+def agent_loop(messages: list, compaction: Compaction | None = None) -> str:
     # messages 就是 main.py 传进来的 history。切片赋值让调用方也能看到压缩后的列表。
     # 例如问「有哪些 Python 文件」，模型可能先请求 glob，收到文件列表后才写最终回答。
     if compaction is None:
@@ -65,7 +66,10 @@ def agent_loop(messages: list, compaction: Compaction | None = None):
         memory_text = memory_store.load_memories(query_memory, dialogue, catalog)
 
     rounds_since_todo = 0
-    reactive_retries = 0
+    recovery = RecoveryState(MODEL, FALLBACK_MODEL)
+    answer_parts = []
+    # 主请求只用 s11 的重试预算。摘要、记忆查询和子 Agent 沿用各自的设置。
+    request_client = client.with_options(max_retries=0)
     while True:
         # 先保存最新一批大结果，再裁中间消息、缩短旧工具结果。
         # 落盘要放在最前面，替换结果后就只能从当前历史里拿到预览或占位提示。
@@ -87,29 +91,49 @@ def agent_loop(messages: list, compaction: Compaction | None = None):
         # 每次请求前取当前状态。工具运行后索引可能已经变化；状态相同则复用上次拼好的字符串。
         context = update_context(TOOLS, memory_index)
         request = dict(
-            model=MODEL, system=get_system_prompt(context),
+            system=get_system_prompt(context),
             messages=inject_memories(messages, user_message, memory_text),
-            tools=TOOLS, max_tokens=8000,
+            tools=TOOLS,
         )
         try:
-            response = client.messages.create(**request)
-        except APIStatusError as exc:
-            if reactive_retries >= MAX_REACTIVE_RETRIES or not is_context_size_error(exc):
-                raise
-            # 应急压缩更新原始 messages。请求里可能是带记忆的临时副本，重试前重新组装一次。
-            # 整次 agent_loop 最多应急重试一次。
-            if not compaction.reactive_compact(messages, summarize_history):
-                raise
-            reactive_retries += 1
-            request["messages"] = inject_memories(messages, user_message, memory_text)
-            request["system"] = get_system_prompt(update_context(TOOLS, memory_index))
-            request["tools"] = TOOLS
-            response = client.messages.create(**request)
+            response = request_message(request_client, request, recovery)
+        except Exception as exc:
+            # 截断恢复会使用流式请求。连接中途断开时，SDK 也可能抛出非 APIError 的异常。
+            # 这里只包模型请求，保留回溯方便定位，CLI 仍可以接收下一条输入。
+            if isinstance(exc, APIStatusError) and is_context_size_error(exc):
+                # 沿用 s08 的存档和应急摘要。下一次循环用新历史重建模型请求，最多压缩一次。
+                if not recovery.reactive_attempted:
+                    recovery.reactive_attempted = True
+                    if compaction.reactive_compact(messages, summarize_history):
+                        continue
+                notice = "上下文过长，本轮已结束。"
+            else:
+                reason = type(exc).__name__
+                if isinstance(exc, APIStatusError):
+                    status = api_status(exc)
+                    reason = f"API {status}" if status != 200 else "流式响应出错"
+                notice = f"模型请求失败（{reason}），本轮已结束。"
+            logger.error("[恢复] %s %s", notice, exc, exc_info=not isinstance(exc, APIError))
+            return "\n\n".join(filter(None, ("".join(answer_parts), notice)))
 
         # 刚拿到回复时就写入日志，方便回看模型为何停下，以及它返回了哪些内容块。
         logger.info("[模型返回] stop_reason = %s", response.stop_reason)
         logger.info("[模型返回] content = %s", response.content)
         logger.info("[完整响应] %s", response)
+
+        if response.stop_reason == "max_tokens":
+            # 上限已升级过。保留可见文本，截断的工具调用可能缺参数，留给模型下一次完整发出。
+            text_blocks = [block for block in response.content if block.type == "text" and block.text.strip()]
+            if text_blocks:
+                compaction.record(messages, {"role": "assistant", "content": text_blocks})
+                answer_parts.append("\n".join(block.text for block in text_blocks))
+            if recovery.continuation_count >= MAX_RECOVERY_RETRIES:
+                notice = "输出仍被截断，已达到本轮续写上限。"
+                logger.warning("[恢复] %s", notice)
+                return "\n\n".join(filter(None, ("".join(answer_parts), notice)))
+            recovery.continuation_count += 1
+            compaction.record(messages, {"role": "user", "content": CONTINUATION_PROMPT})
+            continue
 
         # assistant 代表模型。content 是模型返回的一串内容块，可能同时有文字和工具请求。
         # 先存原始回复，下一次发给模型时，它才能看到工具结果对应哪个请求。
@@ -129,8 +153,9 @@ def agent_loop(messages: list, compaction: Compaction | None = None):
             if dialogue is not None:
                 memory_store.extract_memories(query_memory, dialogue)
                 memory_store.consolidate_memories(query_memory)
-            # 默认执行到这里，这一轮结束。main.py 会取出刚存入历史的回复。
-            return
+            # 一次用户输入可能有多个续写片段。终端收到完整拼接结果，历史仍按原来的消息保存。
+            answer_parts.append("\n".join(block.text for block in response.content if block.type == "text"))
+            return "".join(answer_parts)
 
         # 模型一次可以请求多个工具。逐个检查回复中的内容块，收集这一批工具的结果。
         results = []
@@ -148,7 +173,12 @@ def agent_loop(messages: list, compaction: Compaction | None = None):
                         output = "History compaction requested."
                     else:
                         # 按名字找到执行函数。** 把参数字典展开后传给函数。
-                        output = TOOL_HANDLERS[block.name](**block.input)
+                        try:
+                            output = TOOL_HANDLERS[block.name](**block.input)
+                        except APIError as exc:
+                            # task 的子模型请求失败也要填回本次工具结果，保留调用 ID 配对。
+                            logger.error("[工具请求失败] %s %s", block.name, exc)
+                            output = f"Error: {block.name} model request failed ({type(exc).__name__})."
                         if block.name == "todo_write":
                             rounds_since_todo = 0
                         trigger_hooks("PostToolUse", block, output)

@@ -12,7 +12,6 @@ logger = logging.getLogger(__name__)
 TOKEN_THRESHOLD = 50_000
 KEEP_RECENT_TOOL_RESULTS = 3
 MAX_SUMMARY_FAILURES = 3
-MAX_REACTIVE_RETRIES = 1
 
 TOOL = {
     "name": "compact",

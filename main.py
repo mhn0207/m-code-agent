@@ -1,5 +1,5 @@
 # 从这里开始读。输入一句话后，main.py 把它存进 history，再交给 agent_loop 处理。
-# agent_loop 结束后，main.py 从同一份 history 取出最后的模型回复并打印。
+# agent_loop 返回本轮要显示的文本，可能由几个续写片段组成。
 #
 # 下面是以前尝试过的终端输入兼容代码，目前整段是注释。
 # try:
@@ -69,13 +69,7 @@ if __name__ == "__main__":
         trigger_hooks("UserPromptSubmit", query)
         compaction.record(history, {"role": "user", "content": query})
         # main.py 的循环负责接收下一句，agent_loop 的循环负责处理这一句。
-        agent_loop(history, compaction)
-
-        # agent_loop 会直接更新 history。[-1] 取最后一条消息，也就是模型这轮的最终回复。
-        response_content = history[-1]["content"]
-        if isinstance(response_content, list):
-            for block in response_content:
-                # getattr() 读取内容块的 type，缺少这个属性时返回 None。这里只打印文字块。
-                if getattr(block, "type", None) == "text":
-                    print(block.text)
+        answer = agent_loop(history, compaction)
+        if answer:
+            print(answer)
         print()

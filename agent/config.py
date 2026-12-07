@@ -20,6 +20,8 @@ client = Anthropic(base_url=os.getenv("ANTHROPIC_BASE_URL"))
 # os.environ[...] 读取必填的 MODEL_ID，缺少时会报 KeyError。
 # 这样启动时就能发现模型配置没填。
 MODEL = os.environ["MODEL_ID"]
+# 可选。未配置时，429/529 重试继续使用 MODEL。
+FALLBACK_MODEL = (os.getenv("FALLBACK_MODEL_ID") or "").strip() or None
 
 SUB_SYSTEM = (
     f"You are a coding subagent working at {os.getcwd()}. Complete the assigned task directly without delegating. "
