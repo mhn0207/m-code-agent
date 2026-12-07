@@ -24,6 +24,12 @@ python main.py
 | `PostToolUse` | 工具返回后，输出超过 100,000 字符时写入警告日志。 |
 | `Stop` | 每轮准备结束时，记录当前会话累计的工具结果数。回调可以返回一条非空提示，让模型继续回答。 |
 
+## s05 任务清单
+
+给 Agent 一个多步骤任务时，模型可以先调用 `todo_write` 列出计划，再用 `pending`、`in_progress` 和 `completed` 标记进度。清单显示在终端，只保存在当前进程内存中。
+
+处理同一条用户输入时，连续三个模型回复都没调用 `todo_write`，Agent 会在下一次请求模型前追加 `<reminder>Update your todos.</reminder>`。
+
 ## 配置
 
 在 `.env` 中填写：

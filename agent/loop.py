@@ -12,7 +12,13 @@ logger = logging.getLogger(__name__)
 def agent_loop(messages: list):
     # messages 就是 main.py 传进来的 history。append() 会直接更新同一份列表。
     # 例如问「有哪些 Python 文件」，模型可能先请求 glob，收到文件列表后才写最终回答。
+    rounds_since_todo = 0
     while True:
+        # 只有循环准备继续请求模型时才发提醒。上一轮的 tool_result 已经写进历史。
+        if rounds_since_todo >= 3 and messages:
+            messages.append({"role": "user", "content": "<reminder>Update your todos.</reminder>"})
+            rounds_since_todo = 0
+
         # messages 带着之前的对话和工具结果。tools 告诉模型有哪些工具、各自接受哪些参数。
         # max_tokens 限制本次回复的长度，token 是模型处理文本的单位。
         response = client.messages.create(
@@ -28,6 +34,8 @@ def agent_loop(messages: list):
         # assistant 代表模型。content 是模型返回的一串内容块，可能同时有文字和工具请求。
         # 先存原始回复，下一次发给模型时，它才能看到工具结果对应哪个请求。
         messages.append({"role": "assistant", "content": response.content})
+        # 一个模型回复算一轮，即使里面有多个工具请求也只加 1。
+        rounds_since_todo += 1
 
         # 模型没有要求执行工具时，让 Stop hook 决定是否补一条提示继续请求模型。
         if response.stop_reason != "tool_use":
@@ -49,6 +57,8 @@ def agent_loop(messages: list):
                 if denial_reason is None:
                     # 表里存的是函数本身。按名字找到 run_glob，再用 ** 把字典展开成 pattern="**/*.py"。
                     output = TOOL_HANDLERS[block.name](**block.input)
+                    if block.name == "todo_write":
+                        rounds_since_todo = 0
                     # 工具返回后才触发 PostToolUse。把原请求和输出一起发给回调。
                     trigger_hooks("PostToolUse", block, output)
                 else:
