@@ -18,6 +18,7 @@ from datetime import datetime
 from os import getpid
 from pathlib import Path
 
+from agent.compact import Compaction
 from agent.hooks import trigger_hooks
 from agent.loop import agent_loop
 
@@ -49,8 +50,10 @@ if __name__ == "__main__":
     print("Agent Loop")
     print(f"日志文件 {log_path}")
     print("输入问题，回车发送。输入 q 退出。\n")
-    # 每次提问都沿用这份列表，模型才能看到前面聊过的内容。
+    # history 是下一次准备交给模型的历史，agent_loop 可以原地缩短它。
     history = []
+    # 整个 CLI 会话共用一个 Compaction，原始消息和摘要连续失败次数都在这里累计。
+    compaction = Compaction()
     while True:
         try:
             # \033 开头的转义序列让终端把输入提示显示成青色，最后恢复默认颜色。
@@ -62,11 +65,11 @@ if __name__ == "__main__":
         if query.strip().lower() in ("q", "exit", ""):
             break
 
-        # 先触发提交事件，再把原始输入放进历史。role="user" 表示这句话来自用户。
+        # 先触发提交事件，再把原始输入同时记入 history 和 compaction.transcript。
         trigger_hooks("UserPromptSubmit", query)
-        history.append({"role": "user", "content": query})
+        compaction.record(history, {"role": "user", "content": query})
         # main.py 的循环负责接收下一句，agent_loop 的循环负责处理这一句。
-        agent_loop(history)
+        agent_loop(history, compaction)
 
         # agent_loop 会直接更新 history。[-1] 取最后一条消息，也就是模型这轮的最终回复。
         response_content = history[-1]["content"]
