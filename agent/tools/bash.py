@@ -1,7 +1,9 @@
+# bash 是模型看到的工具名。具体用哪个命令解释器（执行命令字符串的程序）由操作系统决定。
 import os
 import re
 import subprocess
 
+# 第一组在整段命令文本里查找指定片段，第二组按 Windows 命令名称匹配。
 DENY_LIST = (
     "rm -rf /", "sudo", "shutdown", "reboot", "mkfs", "dd if=", "> /dev/",
 )
@@ -23,14 +25,18 @@ TOOL = {
 
 
 def has_command_name(command: str, name: str) -> bool:
-    # 按完整名称匹配，例如 FORMAT.COM。这里检查命令文本，适合演示规则。
+    # pattern 是正则表达式，也就是一条文本匹配规则。它允许名称后带 .exe、.com 等后缀。
+    # 两端的限制让名称作为一个完整词匹配，re.escape(name) 让名称按原文字面解释。
     pattern = rf"(?<![\w.-]){re.escape(name)}(?:\.(?:exe|com|bat|cmd))?(?![\w.-])"
+    # IGNORECASE 忽略大小写。找到匹配时，search 返回匹配对象，否则返回 None。
     return re.search(pattern, command, re.IGNORECASE) is not None
 
 
 def check_deny_list(command: str) -> str | None:
+    # 权限检查和工具函数共用这张表。命中时返回可读的拒绝原因，否则返回 None。
     if not isinstance(command, str):
         raise ValueError("command 必须是字符串")
+    # casefold() 统一大小写，接下来可以直接用 in 查找指定片段。
     lowered = command.casefold()
     for pattern in DENY_LIST:
         if pattern in lowered:
@@ -46,8 +52,9 @@ def run_bash(command: str) -> str:
     if check_deny_list(command) is not None:
         return "Error: Dangerous command blocked"
     try:
-        # 让系统的命令解释器在当前目录执行命令，最多等待 120 秒。
-        # capture_output 收集正常输出和错误输出，text=True 让 Python 返回字符串。
+        # subprocess.run 会启动并等待一个子进程。shell=True 把命令交给系统的命令解释器。
+        # cwd 指定从哪里运行。capture_output 把正常输出 stdout 和错误输出 stderr 都收下来。
+        # text=True 把输出转换成字符串。超过 120 秒会抛出 TimeoutExpired。
         r = subprocess.run(command, shell=True, cwd=os.getcwd(),
                            capture_output=True, text=True, timeout=120)
         # 拼接两种输出并去掉首尾空白。最多保留 50,000 个字符，空输出也返回一条提示。

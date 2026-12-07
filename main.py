@@ -1,4 +1,7 @@
-# # 这里是命令行入口，负责接收用户输入、保存对话历史和显示模型回复。
+# 从这里开始读。输入一句话后，main.py 把它存进 history，再交给 agent_loop 处理。
+# agent_loop 结束后，main.py 从同一份 history 取出最后的模型回复并打印。
+#
+# 下面是以前尝试过的终端输入兼容代码，目前整段是注释。
 # try:
 #     import readline
 #     # 这四行用于处理某些终端输入中文时的退格问题。
@@ -15,27 +18,32 @@ from datetime import datetime
 from os import getpid
 from pathlib import Path
 
+from agent.hooks import trigger_hooks
 from agent.loop import agent_loop
 
 
 def start_session_log() -> Path:
-    # 每次启动用新的文件名，方便回看之前的会话。
+    # __file__ 是当前脚本的路径，parent 是脚本所在的项目目录。
+    # exist_ok=True 表示 logs 目录已经存在时可以继续用。
     log_dir = Path(__file__).resolve().parent / "logs"
     log_dir.mkdir(exist_ok=True)
+    # 文件名包含启动时间和进程编号，同一台机器上的多次启动可以各自保存日志。
     started_at = datetime.now().strftime("%Y%m%d-%H%M%S-%f")
     log_path = log_dir / f"agent-{started_at}-{getpid()}.log"
 
-    # agent.loop 里的日志会交给 agent 记录器，再由它写入文件。
+    # agent.loop、agent.hooks 等子模块的日志会汇总到 agent 这个记录器。
+    # INFO 表示从普通运行信息开始记录。propagate=False 让日志到这一层为止。
     logger = logging.getLogger("agent")
     logger.setLevel(logging.INFO)
     logger.propagate = False
+    # FileHandler 决定日志写到哪个文件，Formatter 决定每行长什么样。
     handler = logging.FileHandler(log_path, encoding="utf-8", errors="backslashreplace")
     handler.setFormatter(logging.Formatter("%(asctime)s %(message)s"))
     logger.addHandler(handler)
     logger.info("[会话开始]")
     return log_path
 
-# 直接运行 python main.py 时进入交互模式。
+# 直接运行 python main.py 时，Python 把 __name__ 设为 "__main__"，进入交互模式。
 if __name__ == "__main__":
     log_path = start_session_log()
     print("Agent Loop")
@@ -50,12 +58,14 @@ if __name__ == "__main__":
         except (EOFError, KeyboardInterrupt):
             # 输入流结束或用户按 Ctrl+C 时，退出外层循环。
             break
-        # strip() 去掉首尾空白，lower() 让大写 Q 也能退出。
+        # 去空白和转小写只用于判断退出。下面存入历史时仍使用原始输入。
         if query.strip().lower() in ("q", "exit", ""):
             break
 
-        # 外层循环每次接收一句用户输入，agent_loop 负责把这一轮处理完。
+        # 先触发提交事件，再把原始输入放进历史。role="user" 表示这句话来自用户。
+        trigger_hooks("UserPromptSubmit", query)
         history.append({"role": "user", "content": query})
+        # main.py 的循环负责接收下一句，agent_loop 的循环负责处理这一句。
         agent_loop(history)
 
         # agent_loop 会直接更新 history。[-1] 取最后一条消息，也就是模型这轮的最终回复。
