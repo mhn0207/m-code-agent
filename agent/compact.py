@@ -112,17 +112,19 @@ def snip_compact(messages, max_messages=50):
 
 
 def micro_compact(messages):
-    # 从最新消息往回数。同一条消息里有多个工具结果时，也从最后一个开始数。
-    # 最近 3 个结果按当前内容保留。更早的结果只有内容超过 120 个字符才缩短。
+    # 最新一批结果可能还没交给模型，整批保留。其余结果仍从后往前数，
+    # 最近 3 个以内的结果也保留，更早的结果只有超过 120 个字符才缩短。
     compacted = messages.copy()
     seen = 0
     for index in range(len(messages) - 1, -1, -1):
         message = messages[index]
         content = None
-        for block_index, block in reversed(_tool_results(message)):
+        results = _tool_results(message)
+        latest_batch = seen == 0
+        for block_index, block in reversed(results):
             seen += 1
             text = block.get("content", "")
-            if seen <= KEEP_RECENT_TOOL_RESULTS or len(str(text)) <= 120:
+            if latest_batch or seen <= KEEP_RECENT_TOOL_RESULTS or len(str(text)) <= 120:
                 continue
             replacement = "[Earlier tool result compacted. Re-run if needed.]"
             if isinstance(text, str) and text.startswith("<persisted-output "):

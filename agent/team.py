@@ -428,21 +428,17 @@ class AgentTeam:
             if inbox:
                 self._append_inbox(messages, inbox)
                 return True
-            if monotonic() >= deadline:
-                self._report_result(name, f"{name} stopped after {IDLE_TIMEOUT}s without new work.")
-                return False
             with self._lock:
                 awaiting_review = any(
                     state.type == "plan_approval" and state.sender == name and state.status == "pending"
                     for state in self.protocols.requests.values()
                 )
-            if awaiting_review or work.task is not None or self._closed.is_set():
-                continue
-            try:
-                task = claim_next_task(name, check_task_workspace)
-            except (OSError, TypeError, ValueError):
-                logger.exception("[团队] %s 读取待认领任务失败", name)
-                continue
+            task = None
+            if not awaiting_review and work.task is None and not self._closed.is_set():
+                try:
+                    task = claim_next_task(name, check_task_workspace)
+                except (OSError, TypeError, ValueError):
+                    logger.exception("[团队] %s 读取待认领任务失败", name)
             if task is not None:
                 work.task = task
                 messages.append({
@@ -450,6 +446,9 @@ class AgentTeam:
                     "content": f"[Claimed task {task.id}] {task.subject}\n{task.description}",
                 })
                 return True
+            if monotonic() >= deadline:
+                self._report_result(name, f"{name} stopped after {IDLE_TIMEOUT}s without new work.")
+                return False
         return False
 
     def _run_teammate_turn(self, name: str, system: str, messages: list, work: TeammateWork) -> str | None:
@@ -469,7 +468,8 @@ class AgentTeam:
             )
             if response.stop_reason == "max_tokens":
                 return "Error: Teammate response was truncated before it could finish."
-            if response.stop_reason != "tool_use":
+            tool_calls = [block for block in response.content if block.type == "tool_use"]
+            if not tool_calls:
                 summary = "\n".join(block.text for block in response.content if block.type == "text")
                 if not summary:
                     return "Error: Teammate returned no final summary."
@@ -479,18 +479,17 @@ class AgentTeam:
             messages.append({"role": "assistant", "content": response.content})
             results = []
             new_mail = []
-            for block in response.content:
-                if block.type == "tool_use":
-                    # 当前调用结束后再看邮箱，关机可阻止同一批里尚未开始的工具。
-                    stopped, inbox = self._consume_inbox(name)
-                    if stopped or self._closed.is_set():
-                        return None
-                    new_mail.extend(inbox)
-                    try:
-                        output = self._run_tool(name, block, work)
-                    except (KeyError, OSError, TypeError, ValueError) as exc:
-                        output = f"Error: {exc}"
-                    results.append({"type": "tool_result", "tool_use_id": block.id, "content": output})
+            for block in tool_calls:
+                # 当前调用结束后再看邮箱，关机可阻止同一批里尚未开始的工具。
+                stopped, inbox = self._consume_inbox(name)
+                if stopped or self._closed.is_set():
+                    return None
+                new_mail.extend(inbox)
+                try:
+                    output = self._run_tool(name, block, work)
+                except (KeyError, OSError, TypeError, ValueError) as exc:
+                    output = f"Error: {exc}"
+                results.append({"type": "tool_result", "tool_use_id": block.id, "content": output})
             messages.append({"role": "user", "content": results})
             # 先交回整批工具结果，再补入收件箱消息，避免把工具请求和结果拆开。
             self._append_inbox(messages, new_mail)

@@ -91,7 +91,9 @@ def agent_loop(
             return ""
         # 调度线程交过来的只是提示词。这里开启普通模型回合，工具权限仍由原来的 hook 处理。
         logger.info("[定时任务] 交付 %s", job.id)
-        compaction.record(messages, {"role": "user", "content": f"[Scheduled {job.id}] {job.prompt}"})
+        query = f"[Scheduled {job.id}] {job.prompt}"
+        trigger_hooks("UserPromptSubmit", query)
+        compaction.record(messages, {"role": "user", "content": query})
     # CLI 先把本轮用户原话追加到两份历史。进入工具循环前保留原始输入及近期对话，
     # 即使 s08 在本轮把它们摘要掉，提取器仍能看到例如「以后缩进用 tab」这样的原话。
     user_message = messages[-1] if messages else None
@@ -111,6 +113,14 @@ def agent_loop(
     # 主请求只用 s11 的重试预算。摘要、记忆查询和子 Agent 沿用各自的设置。
     request_client = client.with_options(max_retries=0)
     while True:
+        # 先领取已经完成的命令和队友消息。后台命令还在运行时，主循环直接准备本次请求。
+        notifications = background.collect_background_results()
+        if team is not None:
+            team.service_next_tool_request()
+            inbox = team.inbox_notification()
+            if inbox is not None:
+                notifications.append(inbox)
+
         # 先保存最新一批大结果，再裁中间消息、缩短旧工具结果。
         # 落盘要放在最前面，替换结果后就只能从当前历史里拿到预览或占位提示。
         messages[:] = tool_result_budget(messages)
@@ -121,14 +131,7 @@ def agent_loop(
         if estimate_token_count(messages) > TOKEN_THRESHOLD:
             compaction.compact_history(messages, summarize_history)
 
-        # 在发请求前收集已经完成的命令。没完成的命令仍在后台跑，主循环不等待。
-        notifications = background.collect_background_results()
-        if team is not None:
-            team.service_next_tool_request()
-            # 收件箱信息和 s13 通知一样作为独立文本送给 Lead，不改变工具结果的配对。
-            inbox = team.inbox_notification()
-            if inbox is not None:
-                notifications.append(inbox)
+        # 新到的通知在裁剪旧历史后附上，确保本次模型看到原文。
         if notifications:
             previous = messages[-1] if messages else None
             compaction.record(messages, {"role": "user", "content": notifications})
@@ -171,6 +174,7 @@ def agent_loop(
                     reason = f"API {status}" if status != 200 else "流式响应出错"
                 notice = f"模型请求失败（{reason}），本轮已结束。"
             logger.error("[恢复] %s %s", notice, exc, exc_info=not isinstance(exc, APIError))
+            trigger_hooks("Stop", messages)
             return "\n\n".join(filter(None, ("".join(answer_parts), notice)))
 
         # 刚拿到回复时就写入日志，方便回看模型为何停下，以及它返回了哪些内容块。
@@ -187,6 +191,7 @@ def agent_loop(
             if recovery.continuation_count >= MAX_RECOVERY_RETRIES:
                 notice = "输出仍被截断，已达到本轮续写上限。"
                 logger.warning("[恢复] %s", notice)
+                trigger_hooks("Stop", messages)
                 return "\n\n".join(filter(None, ("".join(answer_parts), notice)))
             recovery.continuation_count += 1
             compaction.record(messages, {"role": "user", "content": CONTINUATION_PROMPT})
@@ -198,8 +203,9 @@ def agent_loop(
         # 一个模型回复算一轮，即使里面有多个工具请求也只加 1。
         rounds_since_todo += 1
 
-        # 模型没有要求执行工具时，让 Stop hook 决定是否补一条提示继续请求模型。
-        if response.stop_reason != "tool_use":
+        # 以回复里实际的 tool_use 块为准。没有调用才问 Stop hook 是否补提示继续。
+        tool_calls = [block for block in response.content if block.type == "tool_use"]
+        if not tool_calls:
             follow_up = trigger_hooks("Stop", messages)
             if follow_up:
                 # Stop 回调返回提示时，把它当成一条新消息。continue 回到本函数顶部再请求模型。
@@ -222,54 +228,48 @@ def agent_loop(
         # 模型一次可以请求多个工具。逐个检查回复中的内容块，收集这一批工具的结果。
         results = []
         compact_requests = []
-        for block in response.content:
-            if block.type == "tool_use":
-                # 例如 block.name 是 "glob"，block.input 是 {"pattern": "**/*.py"}。
-                # 把整个请求交给执行前的 hook，由权限回调决定能否执行。
-                requires_confirmation = block.name in handlers and mcp.requires_confirmation(block.name)
-                denial_reason = pre_tool_use(block, reason="MCP 工具可能删除数据" if requires_confirmation else None)
-                is_compact = denial_reason is None and block.name == "compact"
-                if denial_reason is None:
-                    if is_compact:
-                        # 例如同一条回复还要求 read_file，就先记下 compact，继续读完并收集结果。
-                        # 现在清空消息会过早丢掉本批工具调用对应的 assistant 消息。
-                        output = "History compaction requested."
-                    elif block.name == "bash" and not isinstance(block.input.get("run_in_background", False), bool):
-                        output = "Error: run_in_background must be a boolean"
-                    elif should_run_background(block.name, block.input):
-                        # 本次 tool_use 先收到启动回执。真实输出之后作为 text 通知送出。
-                        output = background.start_background_task(block)
+        for block in tool_calls:
+            requires_confirmation = block.name in handlers and mcp.requires_confirmation(block.name)
+            denial_reason = pre_tool_use(block, reason="MCP 工具可能删除数据" if requires_confirmation else None)
+            is_compact = denial_reason is None and block.name == "compact"
+            if denial_reason is not None:
+                output = f"Permission denied: {denial_reason}"
+            elif is_compact:
+                # 先收齐同一批调用的结果，再压缩。否则这批工具请求会过早从历史中消失。
+                output = "History compaction requested."
+            elif block.name == "bash" and not isinstance(block.input.get("run_in_background", False), bool):
+                output = "Error: run_in_background must be a boolean"
+            elif should_run_background(block.name, block.input):
+                # 本次 tool_use 先收到启动回执。真实输出和 PostToolUse 在任务完成时处理。
+                output = background.start_background_task(block)
+            else:
+                tool_input = block.input
+                if block.name == "bash" and "run_in_background" in tool_input:
+                    tool_input = {"command": tool_input["command"]}
+                handler = handlers.get(block.name)
+                try:
+                    if handler is None:
+                        output = f"Error: Tool unavailable: {block.name}"
                     else:
-                        # 按名字找到执行函数。** 把参数字典展开后传给函数。
-                        tool_input = block.input
-                        if block.name == "bash" and "run_in_background" in tool_input:
-                            # 后台开关由主循环处理，同步执行函数仍然只收 command。
-                            tool_input = {"command": tool_input["command"]}
-                        try:
-                            handler = handlers.get(block.name)
-                            output = handler(**tool_input) if handler is not None else f"Error: Tool unavailable: {block.name}"
-                        except TypeError as exc:
-                            output = f"Error: {exc}"
-                        except APIError as exc:
-                            # task 的子模型请求失败也要填回本次工具结果，保留调用 ID 配对。
-                            logger.error("[工具请求失败] %s %s", block.name, exc)
-                            output = f"Error: {block.name} model request failed ({type(exc).__name__})."
-                        if block.name == "todo_write":
-                            rounds_since_todo = 0
-                        trigger_hooks("PostToolUse", block, output)
-                else:
-                    # 拒绝也是这次工具调用的结果，后面仍用同一个调用 ID 回传。
-                    output = f"Permission denied: {denial_reason}"
-                # 日志预览前 200 个字符，下面的 content 会保存工具返回的整段文本。
-                logger.info("[工具输出预览] %s", output[:200])
-                # 用模型给出的调用 ID 标明这份结果对应哪一次工具调用。
-                results.append({
-                    "type": "tool_result",
-                    "tool_use_id": block.id,
-                    "content": output,
-                })
-                if is_compact:
-                    compact_requests.append((block, results[-1]))
+                        output = handler(**tool_input)
+                except (KeyError, OSError, TypeError, ValueError) as exc:
+                    output = f"Error: {exc}"
+                except APIError as exc:
+                    # 子模型失败时也要回传这次调用的 ID，让主模型可以调整做法。
+                    logger.error("[工具请求失败] %s %s", block.name, exc)
+                    output = f"Error: {block.name} model request failed ({type(exc).__name__})."
+                except Exception as exc:
+                    logger.exception("[工具执行失败] %s", block.name)
+                    output = f"Error: {block.name} failed ({type(exc).__name__})."
+                if block.name == "todo_write":
+                    rounds_since_todo = 0
+                if handler is not None:
+                    trigger_hooks("PostToolUse", block, output)
+            # 拒绝、失败和成功都按原调用 ID 回传，后续裁剪也保留请求和结果边界。
+            logger.info("[工具输出预览] %s", output[:200])
+            results.append({"type": "tool_result", "tool_use_id": block.id, "content": output})
+            if is_compact:
+                compact_requests.append((block, results[-1]))
 
         # 接口要求以 user 消息承载工具结果，tool_result 标记内容来自工具。
         # 下一次循环会把更新后的历史发给模型，让它根据结果继续回答。

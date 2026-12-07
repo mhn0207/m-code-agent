@@ -26,16 +26,14 @@ def spawn_subagent(description: str) -> str:
             tools=BASE_TOOLS, max_tokens=8000,
         )
         messages.append({"role": "assistant", "content": response.content})
-        if response.stop_reason != "tool_use":
+        tool_calls = [block for block in response.content if block.type == "tool_use"]
+        if response.stop_reason == "max_tokens" or not tool_calls:
             # 只取最后一次回复里的文本。局部列表 messages 不会返回给主 Agent。
             summary = "\n".join(block.text for block in response.content if block.type == "text")
             return summary or "Error: Subagent returned no final summary"
 
         results = []
-        for block in response.content:
-            if block.type != "tool_use":
-                continue
-
+        for block in tool_calls:
             # 就算模型发出了 task 或 todo_write 请求，基础工具表里也找不到执行函数。
             denial_reason = trigger_hooks("PreToolUse", block)
             handler = BASE_HANDLERS.get(block.name)
