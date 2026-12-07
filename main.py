@@ -18,6 +18,7 @@ from datetime import datetime
 from os import getpid
 from pathlib import Path
 
+from agent.background import BackgroundTasks
 from agent.compact import Compaction
 from agent.hooks import trigger_hooks
 from agent.loop import agent_loop
@@ -54,6 +55,8 @@ if __name__ == "__main__":
     history = []
     # 整个 CLI 会话共用一个 Compaction，原始消息和摘要连续失败次数都在这里累计。
     compaction = Compaction()
+    # 下一条用户输入也能收到同一会话里的后台完成通知。
+    background = BackgroundTasks()
     while True:
         try:
             # \033 开头的转义序列让终端把输入提示显示成青色，最后恢复默认颜色。
@@ -69,7 +72,7 @@ if __name__ == "__main__":
         trigger_hooks("UserPromptSubmit", query)
         compaction.record(history, {"role": "user", "content": query})
         # main.py 的循环负责接收下一句，agent_loop 的循环负责处理这一句。
-        answer = agent_loop(history, compaction)
+        answer = agent_loop(history, compaction, background=background)
         if answer:
             print(answer)
         print()

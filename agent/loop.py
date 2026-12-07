@@ -3,8 +3,9 @@ import logging
 
 from anthropic import APIError, APIStatusError
 
+from .background import BackgroundTasks, should_run_background
 from .compact import (
-    TOKEN_THRESHOLD, Compaction, estimate_token_count,
+    TOKEN_THRESHOLD, Compaction, _tool_results, estimate_token_count,
     is_context_size_error, micro_compact, snip_compact, tool_result_budget,
 )
 from .config import FALLBACK_MODEL, MODEL, client
@@ -47,11 +48,15 @@ def query_memory(instructions: str, data: str, max_tokens: int) -> str:
     return "\n".join(block.text for block in response.content if block.type == "text")
 
 
-def agent_loop(messages: list, compaction: Compaction | None = None) -> str:
+def agent_loop(
+    messages: list, compaction: Compaction | None = None, *, background: BackgroundTasks | None = None,
+) -> str:
     # messages 就是 main.py 传进来的 history。切片赋值让调用方也能看到压缩后的列表。
     # 例如问「有哪些 Python 文件」，模型可能先请求 glob，收到文件列表后才写最终回答。
     if compaction is None:
         compaction = Compaction(messages)
+    if background is None:
+        background = BackgroundTasks()
     # CLI 先把本轮用户原话追加到两份历史。进入工具循环前保留原始输入及近期对话，
     # 即使 s08 在本轮把它们摘要掉，提取器仍能看到例如「以后缩进用 tab」这样的原话。
     user_message = messages[-1] if messages else None
@@ -80,6 +85,16 @@ def agent_loop(messages: list, compaction: Compaction | None = None) -> str:
         # 常规摘要失败时，下面仍会用这份经过本地处理的历史请求模型。
         if estimate_token_count(messages) > TOKEN_THRESHOLD:
             compaction.compact_history(messages, summarize_history)
+
+        # 在发请求前收集已经完成的命令。没完成的命令仍在后台跑，主循环不等待。
+        notifications = background.collect_background_results()
+        if notifications:
+            previous = messages[-1] if messages else None
+            compaction.record(messages, {"role": "user", "content": notifications})
+            if previous is not None and _tool_results(previous):
+                # 如果上一条是本批工具结果，就把通知放在它们后面。工具结果必须排在消息开头。
+                # 只合并发给模型的历史，原始归档仍分别记录工具结果和通知。
+                messages[-2:] = [{**previous, "content": [*previous["content"], *notifications]}]
 
         # 只有循环准备继续请求模型时才发提醒。上一轮的 tool_result 已经写进历史。
         if rounds_since_todo >= 3 and messages:
@@ -171,10 +186,19 @@ def agent_loop(messages: list, compaction: Compaction | None = None) -> str:
                         # 例如同一条回复还要求 read_file，就先记下 compact，继续读完并收集结果。
                         # 现在清空消息会过早丢掉本批工具调用对应的 assistant 消息。
                         output = "History compaction requested."
+                    elif block.name == "bash" and not isinstance(block.input.get("run_in_background", False), bool):
+                        output = "Error: run_in_background must be a boolean"
+                    elif should_run_background(block.name, block.input):
+                        # 本次 tool_use 先收到启动回执。真实输出之后作为 text 通知送出。
+                        output = background.start_background_task(block)
                     else:
                         # 按名字找到执行函数。** 把参数字典展开后传给函数。
+                        tool_input = block.input
+                        if block.name == "bash" and "run_in_background" in tool_input:
+                            # 后台开关由主循环处理，同步执行函数仍然只收 command。
+                            tool_input = {"command": tool_input["command"]}
                         try:
-                            output = TOOL_HANDLERS[block.name](**block.input)
+                            output = TOOL_HANDLERS[block.name](**tool_input)
                         except APIError as exc:
                             # task 的子模型请求失败也要填回本次工具结果，保留调用 ID 配对。
                             logger.error("[工具请求失败] %s %s", block.name, exc)
