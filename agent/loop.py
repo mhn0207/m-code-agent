@@ -7,12 +7,15 @@ from .compact import (
     MAX_REACTIVE_RETRIES, TOKEN_THRESHOLD, Compaction, estimate_token_count,
     is_context_size_error, micro_compact, snip_compact, tool_result_budget,
 )
-from .config import MODEL, SYSTEM, client
+from .config import MODEL, build_system, client
 from .hooks import trigger_hooks
+from .memory import MemoryStore, inject_memories, turn_dialogue
 from .tools import TOOL_HANDLERS, TOOLS
+from .tools.files import WORKDIR
 
 
 logger = logging.getLogger(__name__)
+memory_store = MemoryStore(WORKDIR / ".memory")
 
 
 def summarize_history(transcript: str) -> str:
@@ -31,11 +34,33 @@ def summarize_history(transcript: str) -> str:
     return "\n".join(block.text for block in response.content if block.type == "text")
 
 
+def query_memory(instructions: str, data: str, max_tokens: int) -> str:
+    # 选记忆、提取和整理都使用同一个客户端，但请求不带工具，也不进入主对话的历史。
+    response = client.with_options(max_retries=0).messages.create(
+        model=MODEL,
+        system=instructions,
+        messages=[{"role": "user", "content": data}],
+        max_tokens=max_tokens,
+    )
+    return "\n".join(block.text for block in response.content if block.type == "text")
+
+
 def agent_loop(messages: list, compaction: Compaction | None = None):
     # messages 就是 main.py 传进来的 history。切片赋值让调用方也能看到压缩后的列表。
     # 例如问「有哪些 Python 文件」，模型可能先请求 glob，收到文件列表后才写最终回答。
     if compaction is None:
         compaction = Compaction(messages)
+    # CLI 先把本轮用户原话追加到两份历史。进入工具循环前保留原始输入及近期对话，
+    # 即使 s08 在本轮把它们摘要掉，提取器仍能看到例如「以后缩进用 tab」这样的原话。
+    user_message = messages[-1] if messages else None
+    dialogue = None
+    memory_text = ""
+    catalog = memory_store.list_memory_files()
+    system = build_system(memory_store.read_index(catalog))
+    if user_message and user_message["role"] == "user" and isinstance(user_message["content"], str):
+        dialogue = turn_dialogue(compaction.transcript, user_message)
+        memory_text = memory_store.load_memories(query_memory, dialogue, catalog)
+
     rounds_since_todo = 0
     reactive_retries = 0
     while True:
@@ -56,17 +81,21 @@ def agent_loop(messages: list, compaction: Compaction | None = None):
 
         # messages 带着之前的对话和工具结果。tools 告诉模型有哪些工具、各自接受哪些参数。
         # max_tokens 限制本次回复的长度，token 是模型处理文本的单位。
-        request = dict(model=MODEL, system=SYSTEM, messages=messages, tools=TOOLS, max_tokens=8000)
+        request = dict(
+            model=MODEL, system=system, messages=inject_memories(messages, user_message, memory_text),
+            tools=TOOLS, max_tokens=8000,
+        )
         try:
             response = client.messages.create(**request)
         except APIStatusError as exc:
             if reactive_retries >= MAX_REACTIVE_RETRIES or not is_context_size_error(exc):
                 raise
-            # 这次请求已被接口判定过大。应急压缩原地更新 messages，request 也引用这份列表，
-            # 所以复用 request 重试就会发送缩短后的历史。整次 agent_loop 最多应急重试一次。
+            # 应急压缩更新原始 messages。请求里可能是带记忆的临时副本，重试前重新组装一次。
+            # 整次 agent_loop 最多应急重试一次。
             if not compaction.reactive_compact(messages, summarize_history):
                 raise
             reactive_retries += 1
+            request["messages"] = inject_memories(messages, user_message, memory_text)
             response = client.messages.create(**request)
 
         # 刚拿到回复时就写入日志，方便回看模型为何停下，以及它返回了哪些内容块。
@@ -87,6 +116,11 @@ def agent_loop(messages: list, compaction: Compaction | None = None):
                 # Stop 回调返回提示时，把它当成一条新消息。continue 回到本函数顶部再请求模型。
                 compaction.record(messages, {"role": "user", "content": follow_up})
                 continue
+            # 工具和 Stop 回调都处理完，用户这一轮才真正结束。只在这里提取、整理一次，
+            # 新索引留到下一条用户输入再读，这一轮所有请求用的是同一份 SYSTEM。
+            if dialogue is not None:
+                memory_store.extract_memories(query_memory, dialogue)
+                memory_store.consolidate_memories(query_memory)
             # 默认执行到这里，这一轮结束。main.py 会取出刚存入历史的回复。
             return
 

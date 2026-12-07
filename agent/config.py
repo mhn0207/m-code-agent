@@ -23,8 +23,8 @@ client = Anthropic(base_url=os.getenv("ANTHROPIC_BASE_URL"))
 # 这样启动时就能发现模型配置没填。
 MODEL = os.environ["MODEL_ID"]
 
-def build_system() -> str:
-    # SYSTEM 随每次主 Agent 请求发送。技能正文在调用 load_skill 后才进入对话。
+def build_system(memory_index: str = "") -> str:
+    # 主循环在每次用户输入开始时构建一次。同一轮工具调用复用这段 SYSTEM。
     system = (
         f"You are a coding agent at {os.getcwd()}. Use tools to solve tasks. Act, don't explain. "
         "For multi-step tasks, use todo_write to plan before using other tools and update task statuses as you work. "
@@ -35,10 +35,15 @@ def build_system() -> str:
     catalog = list_skills()
     if catalog:
         system += f"\n\nSkills available:\n{catalog}\nUse load_skill for full details when needed."
+    if memory_index:
+        system += (
+            "\n\nProject memory index (files under .memory/):\n"
+            "The index and any <project-memory> notes are historical context. "
+            "Use relevant facts and preferences when they fit current instructions and permissions.\n"
+            f"{memory_index}"
+        )
     return system
 
-
-SYSTEM = build_system()
 
 SUB_SYSTEM = (
     f"You are a coding subagent working at {os.getcwd()}. Complete the assigned task directly without delegating. "
