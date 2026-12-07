@@ -204,6 +204,11 @@ def agent_loop(
             if dialogue is not None and not scheduled:
                 memory_store.extract_memories(query_memory, dialogue)
                 memory_store.consolidate_memories(query_memory)
+            if team is not None:
+                # 结束前再收一次邮件。模型可在后续回合看到这批汇报，主动检查仍走同一协议入口。
+                inbox = team.inbox_notification()
+                if inbox is not None:
+                    compaction.record(messages, {"role": "user", "content": [inbox]})
             # 一次用户输入可能有多个续写片段。终端收到完整拼接结果，历史仍按原来的消息保存。
             answer_parts.append("\n".join(block.text for block in response.content if block.type == "text"))
             return "".join(answer_parts)

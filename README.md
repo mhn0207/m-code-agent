@@ -104,9 +104,15 @@ Lead 和队友用 `send_message` 互发消息。收件箱是 `.mailboxes/<会话
 
 ## s16 团队协议
 
-队友完成一轮后进入待命，每秒检查一次收件箱。收到新消息后，它会接着原来的对话继续工作。可以输入「让 `coder` 列出改动计划，等我看过再让它继续」。Lead 用 `request_plan` 分工，队友用 `submit_plan` 提交计划，Lead 按返回的 `request_id` 调用 `review_plan` 同意或拒绝，并可附反馈。计划审批记录的是协作决定，`bash` 和写文件仍由原有权限规则检查。
+可以输入「让 `coder` 列出改动计划，等我看过再让它继续」。Lead 用 `request_plan` 分工，队友用 `submit_plan` 提交计划，Lead 按返回的 `request_id` 调用 `review_plan` 同意或拒绝，并可附反馈。计划审批记录的是协作决定，`bash` 和写文件仍由原有权限规则检查。
 
 Lead 可以用 `request_shutdown` 让队友在当前工具调用结束后退出。队友回传包含相同 `request_id` 的 `shutdown_response`，Lead 在读取收件箱时将有效回复更新为 `approved` 或 `rejected`。重复回复、类型不符或收发方向不符的回复不会改写状态。
+
+## s17 队友自主认领
+
+可以让 Lead 用 `create_task` 准备任务，再启动队友去处理任务板。队友完成一轮后每 5 秒先检查收件箱，再找 `pending`、没有负责人且依赖已完成的任务。收到新消息或成功认领后继续工作，待命 60 秒无新工作就退出。计划等审批时暂停自动认领，关机请求在工作和待命阶段都有效。
+
+队友可用 `list_tasks` 查看任务板，用 `claim_task` 以自己的名字认领，再用 `complete_task` 完成自己负责的任务。手动和自动认领共用原有的文件锁。队友的汇报和有效协议回复会进入 Lead 的对话。
 
 ## 配置
 

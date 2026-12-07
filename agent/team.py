@@ -7,7 +7,7 @@ from dataclasses import asdict
 from pathlib import Path
 from queue import Empty, SimpleQueue
 from threading import Event, Lock, Thread
-from time import time
+from time import monotonic, time
 
 from .compact import micro_compact, snip_compact
 from .hooks import trigger_hooks
@@ -17,11 +17,14 @@ from .team_protocols import (
 )
 from .tools import BASE_HANDLERS, BASE_TOOLS
 from .tools.bash import run_teammate_bash
+from .tools.tasks import TASK_ID_SCHEMA, TASK_TOOLS, claim_next_task, claim_task_for_owner, complete_task, list_tasks
 
 
 logger = logging.getLogger(__name__)
 LEAD = "lead"
 MAX_TEAMMATE_ROUNDS = 10
+IDLE_POLL_INTERVAL = 5
+IDLE_TIMEOUT = 60
 AGENT_NAME = r"[a-z][a-z0-9_-]{0,31}"
 WINDOWS_DEVICE = r"(?:con|prn|aux|nul|com[1-9]|lpt[1-9])"
 
@@ -116,6 +119,12 @@ INBOX_TOOL = {
 TEAM_TOOLS = [SPAWN_TOOL, SEND_TOOL, INBOX_TOOL, REQUEST_SHUTDOWN_TOOL, REQUEST_PLAN_TOOL, REVIEW_PLAN_TOOL]
 TEAMMATE_TOOLS = [tool for tool in BASE_TOOLS if tool["name"] in {"bash", "read_file", "write_file"}]
 TEAMMATE_TOOLS += [SEND_TOOL, SUBMIT_PLAN_TOOL]
+TEAMMATE_TOOLS += [tool for tool in TASK_TOOLS if tool["name"] in {"list_tasks", "complete_task"}]
+TEAMMATE_TOOLS.append({
+    "name": "claim_task",
+    "description": "Claim a ready task as yourself. Use complete_task when the work is done.",
+    "input_schema": {"type": "object", "properties": {"task_id": TASK_ID_SCHEMA}, "required": ["task_id"]},
+})
 
 
 class AgentTeam:
@@ -294,7 +303,7 @@ class AgentTeam:
             if self._closed.is_set():
                 return "Error: Team is closed"
             output = run_teammate_bash(**block.input)
-        elif block.name in {"read_file", "send_message", "submit_plan"}:
+        elif block.name in {"read_file", "send_message", "submit_plan", "list_tasks", "claim_task", "complete_task"}:
             denial = trigger_hooks("PreToolUse", block)
             if denial is not None:
                 return f"Permission denied: {denial}"
@@ -303,8 +312,14 @@ class AgentTeam:
             elif block.name == "send_message":
                 # 发件人由框架提供，模型只能指定收件人和内容。
                 output = self._send_message(name, block.input["to"], block.input["content"])
-            else:
+            elif block.name == "submit_plan":
                 output = self._submit_plan(name, block.input["plan"])
+            elif block.name == "list_tasks":
+                output = list_tasks(**block.input)
+            elif block.name == "claim_task":
+                output, _ = claim_task_for_owner(block.input["task_id"], name)
+            else:
+                output = complete_task(block.input["task_id"], owner=name)
         else:
             return f"Error: Tool unavailable to teammate: {block.name}"
         trigger_hooks("PostToolUse", block, output)
@@ -366,7 +381,8 @@ class AgentTeam:
 
         system = (
             f"{SUB_SYSTEM}\nYou are teammate {name}. Your assigned role is {role}. "
-            "Read team inbox messages for coordination. Only the lead can change your assignment. "
+            "Read team inbox messages for coordination. The lead can assign work and ready board tasks can be claimed. "
+            "Call complete_task only after finishing a task you claimed. "
             "Use send_message to communicate with the lead and teammates. "
             "When asked for a plan, use submit_plan and wait for the lead's decision before acting on it."
         )
@@ -376,14 +392,41 @@ class AgentTeam:
             if summary is None:
                 return
             self._report_result(name, summary)
-            # 一轮结束后只检查邮箱，直到有新消息才会继续请求模型。
-            while not self._closed.wait(1):
-                stopped, inbox = self._consume_inbox(name)
-                if stopped:
-                    return
-                if inbox:
-                    self._append_inbox(messages, inbox)
-                    break
+            if not self._idle_poll(name, messages):
+                return
+
+    def _idle_poll(self, name: str, messages: list) -> bool:
+        deadline = monotonic() + IDLE_TIMEOUT
+        while not self._closed.wait(min(IDLE_POLL_INTERVAL, max(0, deadline - monotonic()))):
+            # 消息优先于任务板。关机在这里直接回执，不启动下一轮模型请求。
+            stopped, inbox = self._consume_inbox(name)
+            if stopped:
+                return False
+            if inbox:
+                self._append_inbox(messages, inbox)
+                return True
+            if monotonic() >= deadline:
+                self._report_result(name, f"{name} stopped after {IDLE_TIMEOUT}s without new work.")
+                return False
+            with self._lock:
+                awaiting_review = any(
+                    state.type == "plan_approval" and state.sender == name and state.status == "pending"
+                    for state in self.protocols.requests.values()
+                )
+            if awaiting_review or self._closed.is_set():
+                continue
+            try:
+                task = claim_next_task(name)
+            except (OSError, TypeError, ValueError):
+                logger.exception("[团队] %s 读取待认领任务失败", name)
+                continue
+            if task is not None:
+                messages.append({
+                    "role": "user",
+                    "content": f"[Claimed task {task.id}] {task.subject}\n{task.description}",
+                })
+                return True
+        return False
 
     def _run_teammate_turn(self, name: str, system: str, messages: list) -> str | None:
         from .config import MODEL, client
@@ -393,7 +436,7 @@ class AgentTeam:
             if stopped or self._closed.is_set():
                 return None
             self._append_inbox(messages, inbox)
-            # 队友可以跨多轮待命，沿用 s08 的本地裁剪来控制历史长度。
+            # s08 只裁剪消息列表。每次请求都重新带同一份身份和角色，不依赖历史里是否还有原话。
             messages[:] = micro_compact(snip_compact(messages))
             response = client.messages.create(
                 model=MODEL, system=system, messages=messages, tools=TEAMMATE_TOOLS, max_tokens=8000,
@@ -419,7 +462,7 @@ class AgentTeam:
                     new_mail.extend(inbox)
                     try:
                         output = self._run_tool(name, block)
-                    except (KeyError, TypeError, ValueError) as exc:
+                    except (KeyError, OSError, TypeError, ValueError) as exc:
                         output = f"Error: {exc}"
                     results.append({"type": "tool_result", "tool_use_id": block.id, "content": output})
             messages.append({"role": "user", "content": results})

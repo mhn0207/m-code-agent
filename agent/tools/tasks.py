@@ -119,39 +119,69 @@ def create_task(subject: str, description: str = "", blockedBy: list[str] | None
 
 @_task_tool
 def list_tasks() -> str:
-    lines = [f"{task.id} [{task.status}] {task.subject}" for task in _all_tasks()]
+    with _task_lock():
+        lines = [f"{task.id} [{task.status}] {task.subject}" for task in _all_tasks()]
     return "\n".join(lines) or "(no tasks)"
 
 
 @_task_tool
 def get_task(task_id: str) -> str:
-    return _task_json(_load_task(task_id))
+    with _task_lock():
+        return _task_json(_load_task(task_id))
 
 
 @_task_tool
 def claim_task(task_id: str, owner: str = "agent") -> str:
+    return claim_task_for_owner(task_id, owner)[0]
+
+
+def claim_task_for_owner(task_id: str, owner: str) -> tuple[str, Task | None]:
     if not isinstance(owner, str) or not owner.strip():
-        return "Error: owner must be a non-empty string"
+        return "Error: owner must be a non-empty string", None
     with _task_lock():
         task = _load_task(task_id)
-        if task.status != "pending":
-            return f"Error: Task {task_id} is {task.status}, cannot claim"
-        blockers = _unfinished_dependencies(task)
-        if blockers:
-            return f"Blocked by: {', '.join(blockers)}"
+        reason = _claim_blocker(task)
+        if reason:
+            return reason, None
+        return _save_claim(task, owner.strip()), task
 
-        task.owner = owner.strip()
-        task.status = "in_progress"
-        atomic_write(_task_path(task_id), _task_json(task) + "\n")
-    return f"Claimed {task_id} ({task.subject})"
+
+def _claim_blocker(task: Task) -> str | None:
+    if task.status != "pending":
+        return f"Error: Task {task.id} is {task.status}, cannot claim"
+    if task.owner:
+        return f"Error: Task {task.id} already owned by {task.owner}"
+    blockers = _unfinished_dependencies(task)
+    if blockers:
+        return f"Blocked by: {', '.join(blockers)}"
+    return None
+
+
+def _save_claim(task: Task, owner: str) -> str:
+    task.owner = owner
+    task.status = "in_progress"
+    atomic_write(_task_path(task.id), _task_json(task) + "\n")
+    return f"Claimed {task.id} ({task.subject})"
+
+
+def claim_next_task(owner: str) -> Task | None:
+    # 自动认领与手动认领共用文件锁。扫描到可做的任务后，在放锁前就写好负责人。
+    with _task_lock():
+        for task in _all_tasks():
+            if _claim_blocker(task) is None:
+                _save_claim(task, owner)
+                return task
+    return None
 
 
 @_task_tool
-def complete_task(task_id: str) -> str:
+def complete_task(task_id: str, *, owner: str | None = None) -> str:
     with _task_lock():
         task = _load_task(task_id)
         if task.status != "in_progress":
             return f"Error: Task {task_id} is {task.status}, cannot complete"
+        if owner is not None and task.owner != owner:
+            return f"Error: Task {task_id} is not owned by {owner}"
         # 只计算依赖本任务的下游。暂时把本任务视为已完成，确认其他依赖也都满足后再保存。
         unblocked = [
             f"{other.subject} ({other.id})"
