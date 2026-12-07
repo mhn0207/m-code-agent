@@ -17,6 +17,7 @@ from .recovery import CONTINUATION_PROMPT, MAX_RECOVERY_RETRIES, RecoveryState, 
 from .team import TEAM_TOOLS, AgentTeam
 from .tools import TOOL_HANDLERS, TOOLS
 from .tools.files import WORKDIR
+from .worktrees import WORKTREE_HANDLERS, WORKTREE_TOOLS
 
 
 logger = logging.getLogger(__name__)
@@ -60,8 +61,8 @@ def agent_loop(
         compaction = Compaction(messages)
     if background is None:
         background = BackgroundTasks()
-    session_handlers = {}
-    request_tools = TOOLS
+    session_handlers = dict(WORKTREE_HANDLERS)
+    request_tools = [*TOOLS, *WORKTREE_TOOLS]
     if scheduler is not None:
         # 这三个函数需要当前 CLI 的调度器，和无会话状态的工具分开绑定。
         session_handlers.update({

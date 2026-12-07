@@ -78,12 +78,14 @@ def run_background_bash(command: str) -> str:
     return _run_bash(command, background=True)
 
 
-def run_teammate_bash(command: str) -> str:
+def run_teammate_bash(command: str, *, cwd=None) -> str:
     # 队友在自己的线程内等待命令结束，终端输入仍由 Lead 负责。
-    return _run_bash(command, background=False, interactive=False)
+    if cwd is not None and (not cwd.is_dir() or cwd.resolve() != cwd):
+        return f"Error: Worktree directory is missing or has moved: {cwd}"
+    return _run_bash(command, background=False, interactive=False, cwd=cwd)
 
 
-def _run_bash(command: str, *, background: bool, interactive: bool = True) -> str:
+def _run_bash(command: str, *, background: bool, interactive: bool = True, cwd=None) -> str:
     # 直接调用执行函数时也会使用同一张拒绝表。
     if check_deny_list(command) is not None:
         return "Error: Dangerous command blocked"
@@ -93,7 +95,7 @@ def _run_bash(command: str, *, background: bool, interactive: bool = True) -> st
         # cwd 指定从哪里运行。capture_output 把正常输出 stdout 和错误输出 stderr 都收下来。
         # 后台和队友命令没有终端输入，避免它们读走 CLI 的下一条问题或权限确认。
         # text=True 把输出转换成字符串。后台命令由工作线程等待，可以给它更长的超时。
-        r = subprocess.run(command, shell=True, cwd=os.getcwd(),
+        r = subprocess.run(command, shell=True, cwd=cwd if cwd is not None else os.getcwd(),
                            stdin=subprocess.DEVNULL if background or not interactive else None,
                            capture_output=True, text=True, timeout=timeout)
         # 拼接两种输出并去掉首尾空白。最多保留 50,000 个字符，空输出也返回一条提示。

@@ -3,7 +3,7 @@ import json
 import logging
 import re
 from concurrent.futures import Future
-from dataclasses import asdict
+from dataclasses import asdict, dataclass
 from pathlib import Path
 from queue import Empty, SimpleQueue
 from threading import Event, Lock, Thread
@@ -17,7 +17,9 @@ from .team_protocols import (
 )
 from .tools import BASE_HANDLERS, BASE_TOOLS
 from .tools.bash import run_teammate_bash
-from .tools.tasks import TASK_ID_SCHEMA, TASK_TOOLS, claim_next_task, claim_task_for_owner, complete_task, list_tasks
+from .tools.files import use_tool_workspace
+from .tools.tasks import TASK_ID_SCHEMA, TASK_TOOLS, Task, claim_next_task, claim_task_for_owner, complete_task, list_tasks
+from .worktrees import check_task_workspace, worktree_path
 
 
 logger = logging.getLogger(__name__)
@@ -125,6 +127,18 @@ TEAMMATE_TOOLS.append({
     "description": "Claim a ready task as yourself. Use complete_task when the work is done.",
     "input_schema": {"type": "object", "properties": {"task_id": TASK_ID_SCHEMA}, "required": ["task_id"]},
 })
+
+
+@dataclass
+class TeammateWork:
+    # 每个队友线程有自己的当前任务。只有认领成功后才切换目录，完成后恢复默认目录。
+    task: Task | None = None
+
+    @property
+    def workspace(self) -> Path | None:
+        if self.task is not None and self.task.worktree:
+            return worktree_path(self.task.worktree)
+        return None
 
 
 class AgentTeam:
@@ -267,48 +281,51 @@ class AgentTeam:
 
     def service_next_tool_request(self) -> bool:
         try:
-            name, block, result = self._lead_requests.get_nowait()
+            name, block, workspace, result = self._lead_requests.get_nowait()
         except Empty:
             return False
         try:
             logger.info("[团队] %s 请求 %s", name, block.name)
             print(f"\n[队友 {name}] 请求调用 {block.name}。", flush=True)
-            denial = trigger_hooks("PreToolUse", block)
-            if denial is not None:
-                output = f"Permission denied: {denial}"
-            elif block.name == "bash":
-                # 审批在 Lead 终端完成，命令获准后再由队友线程运行。
-                output = None
-            else:
-                # 写入也由 Lead 执行，让同一个文件的检查和写入不会被另一队友插队。
-                output = BASE_HANDLERS[block.name](**block.input)
-                trigger_hooks("PostToolUse", block, output)
+            with use_tool_workspace(workspace):
+                denial = trigger_hooks("PreToolUse", block)
+                if denial is not None:
+                    output = f"Permission denied: {denial}"
+                elif block.name == "bash":
+                    # 审批在 Lead 终端完成，命令获准后再由队友线程运行。
+                    output = None
+                else:
+                    # Lead 在同一目录下检查权限并写入，防止队友插队覆盖首次创建的文件。
+                    output = BASE_HANDLERS[block.name](**block.input)
+                    trigger_hooks("PostToolUse", block, output)
         except Exception as exc:
             logger.exception("[团队] %s 的 %s 调用失败", name, block.name)
             output = f"Error: Teammate tool request failed ({type(exc).__name__})."
         result.set_result(output)
         return True
 
-    def _run_tool(self, name: str, block) -> str:
+    def _run_tool(self, name: str, block, work: TeammateWork) -> str:
+        workspace = work.workspace
         if block.name in {"bash", "write_file"}:
             # 队友把需要终端协调的请求交给 Lead，等待自己的回执。其它队友仍可继续。
             result = Future()
             with self._lock:
                 if self._closed.is_set():
                     return "Error: Team is closed"
-                self._lead_requests.put((name, block, result))
+                self._lead_requests.put((name, block, workspace, result))
             output = result.result()
             if output is not None:
                 return output
             if self._closed.is_set():
                 return "Error: Team is closed"
-            output = run_teammate_bash(**block.input)
+            output = run_teammate_bash(**block.input, cwd=workspace)
         elif block.name in {"read_file", "send_message", "submit_plan", "list_tasks", "claim_task", "complete_task"}:
             denial = trigger_hooks("PreToolUse", block)
             if denial is not None:
                 return f"Permission denied: {denial}"
             if block.name == "read_file":
-                output = BASE_HANDLERS[block.name](**block.input)
+                with use_tool_workspace(workspace):
+                    output = BASE_HANDLERS[block.name](**block.input)
             elif block.name == "send_message":
                 # 发件人由框架提供，模型只能指定收件人和内容。
                 output = self._send_message(name, block.input["to"], block.input["content"])
@@ -317,9 +334,14 @@ class AgentTeam:
             elif block.name == "list_tasks":
                 output = list_tasks(**block.input)
             elif block.name == "claim_task":
-                output, _ = claim_task_for_owner(block.input["task_id"], name)
+                if work.task is not None:
+                    return f"Error: Complete current task {work.task.id} before claiming another"
+                output, work.task = claim_task_for_owner(block.input["task_id"], name, check_task_workspace)
             else:
-                output = complete_task(block.input["task_id"], owner=name)
+                task_id = block.input["task_id"]
+                output = complete_task(task_id, owner=name)
+                if output.startswith("Completed ") and work.task is not None and work.task.id == task_id:
+                    work.task = None
         else:
             return f"Error: Tool unavailable to teammate: {block.name}"
         trigger_hooks("PostToolUse", block, output)
@@ -331,7 +353,7 @@ class AgentTeam:
             self._closed.set()
             while True:
                 try:
-                    _, _, result = self._lead_requests.get_nowait()
+                    _, _, _, result = self._lead_requests.get_nowait()
                 except Empty:
                     return
                 result.set_result("Error: Team is closed")
@@ -382,20 +404,21 @@ class AgentTeam:
         system = (
             f"{SUB_SYSTEM}\nYou are teammate {name}. Your assigned role is {role}. "
             "Read team inbox messages for coordination. The lead can assign work and ready board tasks can be claimed. "
-            "Call complete_task only after finishing a task you claimed. "
+            "Call complete_task only after finishing all file operations for your current task. "
             "Use send_message to communicate with the lead and teammates. "
             "When asked for a plan, use submit_plan and wait for the lead's decision before acting on it."
         )
         messages = [{"role": "user", "content": prompt}]
+        work = TeammateWork()
         while not self._closed.is_set():
-            summary = self._run_teammate_turn(name, system, messages)
+            summary = self._run_teammate_turn(name, system, messages, work)
             if summary is None:
                 return
             self._report_result(name, summary)
-            if not self._idle_poll(name, messages):
+            if not self._idle_poll(name, messages, work):
                 return
 
-    def _idle_poll(self, name: str, messages: list) -> bool:
+    def _idle_poll(self, name: str, messages: list, work: TeammateWork) -> bool:
         deadline = monotonic() + IDLE_TIMEOUT
         while not self._closed.wait(min(IDLE_POLL_INTERVAL, max(0, deadline - monotonic()))):
             # 消息优先于任务板。关机在这里直接回执，不启动下一轮模型请求。
@@ -413,14 +436,15 @@ class AgentTeam:
                     state.type == "plan_approval" and state.sender == name and state.status == "pending"
                     for state in self.protocols.requests.values()
                 )
-            if awaiting_review or self._closed.is_set():
+            if awaiting_review or work.task is not None or self._closed.is_set():
                 continue
             try:
-                task = claim_next_task(name)
+                task = claim_next_task(name, check_task_workspace)
             except (OSError, TypeError, ValueError):
                 logger.exception("[团队] %s 读取待认领任务失败", name)
                 continue
             if task is not None:
+                work.task = task
                 messages.append({
                     "role": "user",
                     "content": f"[Claimed task {task.id}] {task.subject}\n{task.description}",
@@ -428,7 +452,7 @@ class AgentTeam:
                 return True
         return False
 
-    def _run_teammate_turn(self, name: str, system: str, messages: list) -> str | None:
+    def _run_teammate_turn(self, name: str, system: str, messages: list, work: TeammateWork) -> str | None:
         from .config import MODEL, client
 
         for _ in range(MAX_TEAMMATE_ROUNDS):
@@ -438,8 +462,10 @@ class AgentTeam:
             self._append_inbox(messages, inbox)
             # s08 只裁剪消息列表。每次请求都重新带同一份身份和角色，不依赖历史里是否还有原话。
             messages[:] = micro_compact(snip_compact(messages))
+            workspace = work.workspace
+            current_system = f"{system}\nCurrent task worktree: {workspace}" if workspace else system
             response = client.messages.create(
-                model=MODEL, system=system, messages=messages, tools=TEAMMATE_TOOLS, max_tokens=8000,
+                model=MODEL, system=current_system, messages=messages, tools=TEAMMATE_TOOLS, max_tokens=8000,
             )
             if response.stop_reason == "max_tokens":
                 return "Error: Teammate response was truncated before it could finish."
@@ -461,7 +487,7 @@ class AgentTeam:
                         return None
                     new_mail.extend(inbox)
                     try:
-                        output = self._run_tool(name, block)
+                        output = self._run_tool(name, block, work)
                     except (KeyError, OSError, TypeError, ValueError) as exc:
                         output = f"Error: {exc}"
                     results.append({"type": "tool_result", "tool_use_id": block.id, "content": output})

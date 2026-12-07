@@ -1,6 +1,7 @@
 # s12 持久任务。每个任务单独保存为 JSON，重启后仍可按 ID 查询和继续。
 import json
 import re
+from collections.abc import Callable
 from contextlib import contextmanager
 from dataclasses import asdict, dataclass
 from functools import wraps
@@ -25,6 +26,7 @@ class Task:
     status: str
     owner: str | None
     blockedBy: list[str]
+    worktree: str | None = None
 
 
 def _local_path(path: Path) -> Path:
@@ -120,7 +122,10 @@ def create_task(subject: str, description: str = "", blockedBy: list[str] | None
 @_task_tool
 def list_tasks() -> str:
     with _task_lock():
-        lines = [f"{task.id} [{task.status}] {task.subject}" for task in _all_tasks()]
+        lines = [
+            f"{task.id} [{task.status}] {task.subject}" + (f" (worktree: {task.worktree})" if task.worktree else "")
+            for task in _all_tasks()
+        ]
     return "\n".join(lines) or "(no tasks)"
 
 
@@ -135,7 +140,9 @@ def claim_task(task_id: str, owner: str = "agent") -> str:
     return claim_task_for_owner(task_id, owner)[0]
 
 
-def claim_task_for_owner(task_id: str, owner: str) -> tuple[str, Task | None]:
+def claim_task_for_owner(
+    task_id: str, owner: str, check_workspace: Callable[[Task], str | None] | None = None,
+) -> tuple[str, Task | None]:
     if not isinstance(owner, str) or not owner.strip():
         return "Error: owner must be a non-empty string", None
     with _task_lock():
@@ -143,6 +150,10 @@ def claim_task_for_owner(task_id: str, owner: str) -> tuple[str, Task | None]:
         reason = _claim_blocker(task)
         if reason:
             return reason, None
+        if check_workspace is not None:
+            reason = check_workspace(task)
+            if reason:
+                return reason, None
         return _save_claim(task, owner.strip()), task
 
 
@@ -164,11 +175,11 @@ def _save_claim(task: Task, owner: str) -> str:
     return f"Claimed {task.id} ({task.subject})"
 
 
-def claim_next_task(owner: str) -> Task | None:
+def claim_next_task(owner: str, check_workspace: Callable[[Task], str | None] | None = None) -> Task | None:
     # 自动认领与手动认领共用文件锁。扫描到可做的任务后，在放锁前就写好负责人。
     with _task_lock():
         for task in _all_tasks():
-            if _claim_blocker(task) is None:
+            if _claim_blocker(task) is None and (check_workspace is None or check_workspace(task) is None):
                 _save_claim(task, owner)
                 return task
     return None

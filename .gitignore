@@ -10,3 +10,4 @@ __pycache__/
 /.scheduled_tasks.json
 /.scheduled_tasks.lock
 /.mailboxes/
+/.worktrees/

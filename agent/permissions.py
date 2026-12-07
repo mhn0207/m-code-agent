@@ -31,6 +31,11 @@ PERMISSION_RULES = [
         "check": lambda _: True,
         "message": "将执行 Windows 命令",
     },
+    {
+        "tools": ("remove_worktree",),
+        "check": lambda args: args.get("discard_changes") is True,
+        "message": "将删除 worktree，可能丢弃文件改动和独有提交",
+    },
 ]
 
 

@@ -114,6 +114,12 @@ Lead 可以用 `request_shutdown` 让队友在当前工具调用结束后退出�
 
 队友可用 `list_tasks` 查看任务板，用 `claim_task` 以自己的名字认领，再用 `complete_task` 完成自己负责的任务。手动和自动认领共用原有的文件锁。队友的汇报和有效协议回复会进入 Lead 的对话。
 
+## s18 任务目录隔离
+
+Lead 可以先创建任务，再用 `create_worktree(name, task_id)` 从当前 Git `HEAD` 建立 `.worktrees/<name>/` 和分支 `wt/<name>`。任务保持 `pending`。队友认领后，`bash`、`read_file` 和 `write_file` 从对应目录运行，原有的权限检查照常执行。队友完成当前任务后才认领下一张卡片，未绑定目录的任务使用主工作区。
+
+`keep_worktree(name)` 保留目录和分支供审阅。任务完成后，`remove_worktree(name)` 可以清理目录及分支，并解除任务绑定。目录有文件改动或分支有当前 `HEAD` 未包含的提交时，删除需要传入 `discard_changes=true` 并在终端确认。生命周期记录保存在 `.worktrees/events.jsonl`。
+
 ## 配置
 
 在 `.env` 中填写：

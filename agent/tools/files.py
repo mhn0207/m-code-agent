@@ -1,9 +1,22 @@
 # 本模块的四个工具分别负责读取文件、整份写入、局部替换和按路径通配符列出文件。
+from contextlib import contextmanager
+from contextvars import ContextVar
 from glob import iglob
 from pathlib import Path
 
 # cwd 是运行命令时所在的目录。从项目根目录运行 main.py 时，这里就是项目目录。
 WORKDIR = Path.cwd().resolve()
+_tool_workspace: ContextVar[Path | None] = ContextVar("tool_workspace", default=None)
+
+
+@contextmanager
+def use_tool_workspace(workspace: Path | None):
+    # 让当前工具和权限检查用同一个目录。退出后恢复原值，其他线程的目录不受影响。
+    token = _tool_workspace.set(workspace)
+    try:
+        yield
+    finally:
+        _tool_workspace.reset(token)
 
 # 这几份字典会通过 TOOLS 发给模型。properties 列出可传参数，required 指出必须传哪些。
 # 例如 read_file 必须有 path，limit 可省略，省略时 run_read 使用默认值 None。
@@ -64,8 +77,13 @@ GLOB_TOOL = {
 def safe_path(path: str) -> Path:
     # Path 对象用 / 拼接路径，例如 WORKDIR / "notes.txt"。
     # resolve() 得到解析后的绝对路径，随后用 is_relative_to() 判断它是否位于工作目录内。
-    file_path = (WORKDIR / path).resolve()
-    if not file_path.is_relative_to(WORKDIR):
+    workspace = _tool_workspace.get()
+    if workspace is None:
+        workspace = WORKDIR
+    elif not workspace.is_dir() or workspace.resolve() != workspace:
+        raise ValueError(f"Worktree directory is missing or has moved: {workspace}")
+    file_path = (workspace / path).resolve()
+    if not file_path.is_relative_to(workspace):
         raise ValueError(f"Path escapes workspace: {path}")
     return file_path
 
