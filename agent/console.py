@@ -41,9 +41,9 @@ class ConsoleInput:
             try:
                 query = self._take_query(0)
             except Empty:
-                # 定时回合遇到审批时，先结束等待中的普通输入，再显示确认提示。
+                # 定时回合或队友需要审批时，先结束等待中的普通输入，再显示确认提示。
                 # 即使用户此前键入了 y，那一行也不能批准这次工具调用。
-                print("定时任务等待确认。请先按 Enter 结束当前输入。", flush=True)
+                print("请先按 Enter 结束当前输入，再确认工具调用。", flush=True)
                 query = self._take_query(None)
                 if query is not None and not query.strip():
                     return input(prompt)

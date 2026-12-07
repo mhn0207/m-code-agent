@@ -14,6 +14,7 @@ from .hooks import trigger_hooks
 from .memory import MemoryStore, inject_memories, turn_dialogue
 from .prompt import get_system_prompt, update_context
 from .recovery import CONTINUATION_PROMPT, MAX_RECOVERY_RETRIES, RecoveryState, api_status, request_message
+from .team import TEAM_TOOLS, AgentTeam
 from .tools import TOOL_HANDLERS, TOOLS
 from .tools.files import WORKDIR
 
@@ -51,7 +52,7 @@ def query_memory(instructions: str, data: str, max_tokens: int) -> str:
 
 def agent_loop(
     messages: list, compaction: Compaction | None = None, *, background: BackgroundTasks | None = None,
-    scheduler: CronScheduler | None = None, scheduled: bool = False,
+    scheduler: CronScheduler | None = None, scheduled: bool = False, team: AgentTeam | None = None,
 ) -> str:
     # messages 就是 main.py 传进来的 history。切片赋值让调用方也能看到压缩后的列表。
     # 例如问「有哪些 Python 文件」，模型可能先请求 glob，收到文件列表后才写最终回答。
@@ -59,16 +60,23 @@ def agent_loop(
         compaction = Compaction(messages)
     if background is None:
         background = BackgroundTasks()
-    cron_handlers = {}
+    session_handlers = {}
     request_tools = TOOLS
     if scheduler is not None:
         # 这三个函数需要当前 CLI 的调度器，和无会话状态的工具分开绑定。
-        cron_handlers = {
+        session_handlers.update({
             "schedule_cron": scheduler.schedule_job,
             "list_crons": scheduler.list_jobs,
             "cancel_cron": scheduler.cancel_job,
-        }
-        request_tools = [*TOOLS, *CRON_TOOLS]
+        })
+        request_tools = [*request_tools, *CRON_TOOLS]
+    if team is not None:
+        session_handlers.update({
+            "spawn_teammate": team.spawn_teammate_thread,
+            "send_message": team.send_message,
+            "check_inbox": team.check_inbox,
+        })
+        request_tools = [*request_tools, *TEAM_TOOLS]
     if scheduled:
         job = scheduler.take_due_job() if scheduler is not None else None
         if job is None:
@@ -107,6 +115,12 @@ def agent_loop(
 
         # 在发请求前收集已经完成的命令。没完成的命令仍在后台跑，主循环不等待。
         notifications = background.collect_background_results()
+        if team is not None:
+            team.service_next_tool_request()
+            # 收件箱信息和 s13 通知一样作为独立文本送给 Lead，不改变工具结果的配对。
+            inbox = team.inbox_notification()
+            if inbox is not None:
+                notifications.append(inbox)
         if notifications:
             previous = messages[-1] if messages else None
             compaction.record(messages, {"role": "user", "content": notifications})
@@ -217,10 +231,10 @@ def agent_loop(
                             # 后台开关由主循环处理，同步执行函数仍然只收 command。
                             tool_input = {"command": tool_input["command"]}
                         try:
-                            handler = cron_handlers.get(block.name) or TOOL_HANDLERS[block.name]
+                            handler = session_handlers.get(block.name) or TOOL_HANDLERS[block.name]
                             output = handler(**tool_input)
                         except TypeError as exc:
-                            if block.name not in cron_handlers:
+                            if block.name not in session_handlers:
                                 raise
                             output = f"Error: {exc}"
                         except APIError as exc:

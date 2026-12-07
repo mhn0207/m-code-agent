@@ -18,6 +18,7 @@ from datetime import datetime
 from os import getpid
 from pathlib import Path
 from queue import Empty
+from uuid import uuid4
 
 from agent.background import BackgroundTasks
 from agent.compact import Compaction
@@ -26,6 +27,7 @@ from agent.cron import CronScheduler
 from agent.hooks import trigger_hooks
 from agent.loop import agent_loop
 from agent.permissions import confirmation_input
+from agent.team import AgentTeam
 from agent.tools.files import WORKDIR
 
 
@@ -58,21 +60,25 @@ def run_session(scheduler: CronScheduler, console: ConsoleInput) -> None:
     compaction = Compaction()
     # 下一条用户输入也能收到同一会话里的后台完成通知。
     background = BackgroundTasks()
+    # 每个 CLI 会话用不同的邮箱目录，另一终端的 Lead 不会消费这组队友的消息。
+    team = AgentTeam(WORKDIR / ".mailboxes" / uuid4().hex)
     while True:
         try:
             query = console.read_query(timeout=0.2)
         except Empty:
+            if team.service_next_tool_request():
+                continue
             if not scheduler.has_due_job():
                 continue
             # 手动和定时回合都在主线程执行。Agent 忙时，调度器继续排队，等它空闲再交付。
             print("\n[定时任务] 开始处理。", flush=True)
-            answer = agent_loop(history, compaction, background=background, scheduler=scheduler, scheduled=True)
+            answer = agent_loop(history, compaction, background=background, scheduler=scheduler, scheduled=True, team=team)
         else:
             if query is None or query.strip().lower() in EXIT_WORDS:
                 break
             trigger_hooks("UserPromptSubmit", query)
             compaction.record(history, {"role": "user", "content": query})
-            answer = agent_loop(history, compaction, background=background, scheduler=scheduler)
+            answer = agent_loop(history, compaction, background=background, scheduler=scheduler, team=team)
 
         if answer:
             print(answer)

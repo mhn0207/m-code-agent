@@ -78,7 +78,12 @@ def run_background_bash(command: str) -> str:
     return _run_bash(command, background=True)
 
 
-def _run_bash(command: str, *, background: bool) -> str:
+def run_teammate_bash(command: str) -> str:
+    # 队友在自己的线程内等待命令结束，终端输入仍由 Lead 负责。
+    return _run_bash(command, background=False, interactive=False)
+
+
+def _run_bash(command: str, *, background: bool, interactive: bool = True) -> str:
     # 直接调用执行函数时也会使用同一张拒绝表。
     if check_deny_list(command) is not None:
         return "Error: Dangerous command blocked"
@@ -86,10 +91,10 @@ def _run_bash(command: str, *, background: bool) -> str:
     try:
         # subprocess.run 会启动并等待一个子进程。shell=True 把命令交给系统的命令解释器。
         # cwd 指定从哪里运行。capture_output 把正常输出 stdout 和错误输出 stderr 都收下来。
-        # 后台命令没有终端输入，避免它读走 CLI 的下一条问题或权限确认。
+        # 后台和队友命令没有终端输入，避免它们读走 CLI 的下一条问题或权限确认。
         # text=True 把输出转换成字符串。后台命令由工作线程等待，可以给它更长的超时。
         r = subprocess.run(command, shell=True, cwd=os.getcwd(),
-                           stdin=subprocess.DEVNULL if background else None,
+                           stdin=subprocess.DEVNULL if background or not interactive else None,
                            capture_output=True, text=True, timeout=timeout)
         # 拼接两种输出并去掉首尾空白。最多保留 50,000 个字符，空输出也返回一条提示。
         out = (r.stdout + r.stderr).strip()
