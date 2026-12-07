@@ -4,7 +4,7 @@ from .bash import BACKGROUND_TOOL as BACKGROUND_BASH_TOOL
 from .bash import TOOL as BASH_TOOL, run_bash
 from .files import EDIT_TOOL, GLOB_TOOL, READ_TOOL, WRITE_TOOL, run_edit, run_glob, run_read, run_write
 from .skills import TOOL as LOAD_SKILL_TOOL, load_skill
-from .task import TOOL as TASK_TOOL, spawn_subagent
+from .subagent import TOOL as SUBAGENT_TOOL, spawn_subagent
 from .tasks import TASK_HANDLERS, TASK_TOOLS
 from .todo import TOOL as TODO_TOOL, run_todo_write
 
@@ -13,7 +13,7 @@ from .todo import TOOL as TODO_TOOL, run_todo_write
 FILE_TOOLS = [READ_TOOL, WRITE_TOOL, EDIT_TOOL, GLOB_TOOL]
 BASE_TOOLS = [BASH_TOOL, *FILE_TOOLS]
 # compact 在这里向模型声明参数。它需要当前历史，主循环收齐本批结果后会直接处理它。
-TOOLS = [BACKGROUND_BASH_TOOL, *FILE_TOOLS, TODO_TOOL, TASK_TOOL, LOAD_SKILL_TOOL, COMPACT_TOOL, *TASK_TOOLS]
+TOOLS = [BACKGROUND_BASH_TOOL, *FILE_TOOLS, TODO_TOOL, SUBAGENT_TOOL, LOAD_SKILL_TOOL, COMPACT_TOOL, *TASK_TOOLS]
 
 # BASE_HANDLERS 把五个基础工具的名字对应到实际执行的函数。
 # 例如 GLOB_TOOL["name"] 就是键 "glob"，取到的值是函数 run_glob，等传参时才真正运行。
@@ -29,7 +29,7 @@ BASE_HANDLERS = {
 TOOL_HANDLERS = {
     **BASE_HANDLERS,
     TODO_TOOL["name"]: run_todo_write,
-    TASK_TOOL["name"]: spawn_subagent,
+    SUBAGENT_TOOL["name"]: spawn_subagent,
     LOAD_SKILL_TOOL["name"]: load_skill,
     **TASK_HANDLERS,
 }

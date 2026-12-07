@@ -75,6 +75,9 @@ def agent_loop(
             "spawn_teammate": team.spawn_teammate_thread,
             "send_message": team.send_message,
             "check_inbox": team.check_inbox,
+            "request_shutdown": team.request_shutdown,
+            "request_plan": team.request_plan,
+            "review_plan": team.review_plan,
         })
         request_tools = [*request_tools, *TEAM_TOOLS]
     if scheduled:

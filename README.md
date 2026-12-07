@@ -96,11 +96,17 @@ python main.py
 
 ## s15 Agent 团队
 
-可以输入「组队检查代码。让 `coder` 看接口实现，`reviewer` 看测试覆盖，把发现发给 Lead」。Lead 用 `spawn_teammate` 分配任务。每个队友在独立线程里使用自己的对话历史，最多请求模型 10 轮，结束时向 Lead 发送汇报。原来的 `task` 仍可用来同步委派一次性任务。
+可以输入「组队检查代码。让 `coder` 看接口实现，`reviewer` 看测试覆盖，把发现发给 Lead」。Lead 用 `spawn_teammate` 分配任务。每个队友在独立线程里使用自己的对话历史，每轮工作最多请求模型 10 次，结束时向 Lead 发送汇报。原来的 `task` 仍可用来同步委派一次性任务。
 
-Lead 和队友用 `send_message` 互发消息。收件箱是 `.mailboxes/<会话编号>/<名字>.jsonl`，读取后会清空。Lead 可用 `check_inbox` 主动查看，也会在后续模型请求前自动收到新消息。队友结束后不再接收消息，CLI 退出后团队结束。
+Lead 和队友用 `send_message` 互发消息。收件箱是 `.mailboxes/<会话编号>/<名字>.jsonl`，读取后会清空。Lead 可用 `check_inbox` 主动查看，也会在后续模型请求前自动收到新消息。CLI 退出后团队结束。
 
 队友可调用 `bash`、`read_file`、`write_file` 和 `send_message`。队友的 `bash` 和写文件请求先交给 Lead 走原有权限检查，有确认提示时仍按终端里的 `是否允许？[y/N]` 操作。队友获准后运行的命令从空输入读取，终端仍可处理其他输入。
+
+## s16 团队协议
+
+队友完成一轮后进入待命，每秒检查一次收件箱。收到新消息后，它会接着原来的对话继续工作。可以输入「让 `coder` 列出改动计划，等我看过再让它继续」。Lead 用 `request_plan` 分工，队友用 `submit_plan` 提交计划，Lead 按返回的 `request_id` 调用 `review_plan` 同意或拒绝，并可附反馈。计划审批记录的是协作决定，`bash` 和写文件仍由原有权限规则检查。
+
+Lead 可以用 `request_shutdown` 让队友在当前工具调用结束后退出。队友回传包含相同 `request_id` 的 `shutdown_response`，Lead 在读取收件箱时将有效回复更新为 `approved` 或 `rejected`。重复回复、类型不符或收发方向不符的回复不会改写状态。
 
 ## 配置
 

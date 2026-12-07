@@ -53,15 +53,13 @@ def start_session_log() -> Path:
     return log_path
 
 
-def run_session(scheduler: CronScheduler, console: ConsoleInput) -> None:
+def run_session(scheduler: CronScheduler, console: ConsoleInput, team: AgentTeam) -> None:
     # history 是下一次准备交给模型的历史，agent_loop 可以原地缩短它。
     history = []
     # 整个 CLI 会话共用一个 Compaction，原始消息和摘要连续失败次数都在这里累计。
     compaction = Compaction()
     # 下一条用户输入也能收到同一会话里的后台完成通知。
     background = BackgroundTasks()
-    # 每个 CLI 会话用不同的邮箱目录，另一终端的 Lead 不会消费这组队友的消息。
-    team = AgentTeam(WORKDIR / ".mailboxes" / uuid4().hex)
     while True:
         try:
             query = console.read_query(timeout=0.2)
@@ -92,13 +90,16 @@ if __name__ == "__main__":
     print("输入问题，回车发送。输入 q 退出。\n")
     scheduler = CronScheduler(WORKDIR / ".scheduled_tasks.json")
     console = ConsoleInput()
+    # 每个 CLI 会话用不同的邮箱目录，另一终端的 Lead 不会消费这组队友的消息。
+    team = AgentTeam(WORKDIR / ".mailboxes" / uuid4().hex)
     token = confirmation_input.set(console.confirm)
     try:
         with scheduler.running():
             if scheduler.durable_error:
                 print(f"持久定时任务暂不可用：{scheduler.durable_error}")
-            run_session(scheduler, console)
+            run_session(scheduler, console, team)
     except KeyboardInterrupt:
         pass
     finally:
+        team.close()
         confirmation_input.reset(token)

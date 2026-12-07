@@ -3,12 +3,18 @@ import json
 import logging
 import re
 from concurrent.futures import Future
+from dataclasses import asdict
 from pathlib import Path
 from queue import Empty, SimpleQueue
-from threading import Lock, Thread
+from threading import Event, Lock, Thread
 from time import time
 
+from .compact import micro_compact, snip_compact
 from .hooks import trigger_hooks
+from .team_protocols import (
+    REQUEST_PLAN_TOOL, REQUEST_SHUTDOWN_TOOL, REQUEST_TYPES, RESPONSE_TYPES, REVIEW_PLAN_TOOL, SUBMIT_PLAN_TOOL,
+    TeamProtocols,
+)
 from .tools import BASE_HANDLERS, BASE_TOOLS
 from .tools.bash import run_teammate_bash
 
@@ -40,8 +46,12 @@ class MessageBus:
             raise ValueError(f"Unexpected mailbox path: {agent}")
         return path
 
-    def send(self, from_agent: str, to_agent: str, content: str, msg_type: str = "message") -> None:
+    def send(
+        self, from_agent: str, to_agent: str, content: str, msg_type: str = "message", *, metadata: dict | None = None,
+    ) -> None:
         message = {"from": from_agent, "to": to_agent, "content": content, "type": msg_type, "ts": time()}
+        if metadata is not None:
+            message["metadata"] = metadata
         with self._lock:
             inbox = self._inbox_path(to_agent)
             inbox.parent.mkdir(parents=True, exist_ok=True)
@@ -65,6 +75,7 @@ class MessageBus:
                     if (
                         not isinstance(message, dict) or message.get("to") != agent
                         or not _valid_name(message.get("from")) or not isinstance(message.get("content"), str)
+                        or not isinstance(message.get("type", "message"), str)
                     ):
                         raise ValueError("Invalid inbox message")
                 except ValueError:
@@ -102,16 +113,19 @@ INBOX_TOOL = {
     "description": "Read and consume new teammate messages. Inbox updates may also arrive in conversation history.",
     "input_schema": {"type": "object", "properties": {}},
 }
-TEAM_TOOLS = [SPAWN_TOOL, SEND_TOOL, INBOX_TOOL]
-TEAMMATE_TOOLS = [tool for tool in BASE_TOOLS if tool["name"] in {"bash", "read_file", "write_file"}] + [SEND_TOOL]
+TEAM_TOOLS = [SPAWN_TOOL, SEND_TOOL, INBOX_TOOL, REQUEST_SHUTDOWN_TOOL, REQUEST_PLAN_TOOL, REVIEW_PLAN_TOOL]
+TEAMMATE_TOOLS = [tool for tool in BASE_TOOLS if tool["name"] in {"bash", "read_file", "write_file"}]
+TEAMMATE_TOOLS += [SEND_TOOL, SUBMIT_PLAN_TOOL]
 
 
 class AgentTeam:
     def __init__(self, mailbox_dir: Path):
         self.bus = MessageBus(mailbox_dir)
+        self.protocols = TeamProtocols(self.bus.send)
         # 结束的名字仍登记在本次会话，防止同名新队友收到上一次分工的消息。
         self._teammates: dict[str, bool] = {}
         self._lock = Lock()
+        self._closed = Event()
         self._lead_requests = SimpleQueue()
 
     def spawn_teammate_thread(self, name: str, role: str, prompt: str) -> str:
@@ -120,6 +134,8 @@ class AgentTeam:
         if not all(isinstance(value, str) and value.strip() for value in (role, prompt)):
             return "Error: role and prompt must be non-empty strings"
         with self._lock:
+            if self._closed.is_set():
+                return "Error: Team is closed"
             if name in self._teammates:
                 return f"Error: Teammate name is already in use: {name}"
             thread = Thread(target=self._run_teammate, args=(name, role, prompt), name=f"teammate-{name}", daemon=True)
@@ -138,6 +154,8 @@ class AgentTeam:
         if not _valid_name(to) or not isinstance(content, str) or not content.strip():
             return "Error: send_message requires a valid recipient and non-empty content"
         with self._lock:
+            if self._closed.is_set():
+                return "Error: Team is closed"
             if to != LEAD and not self._teammates.get(to):
                 return f"Error: No active teammate named {to}"
             try:
@@ -146,15 +164,91 @@ class AgentTeam:
                 return f"Error: Could not send message: {exc}"
         return f"Sent message to {to}"
 
+    def request_shutdown(self, name: str, reason: str = "No further work is needed.") -> str:
+        if not _valid_name(name) or not isinstance(reason, str):
+            return "Error: request_shutdown requires a valid teammate name and text reason"
+        with self._lock:
+            if self._closed.is_set() or not self._teammates.get(name):
+                return f"Error: No active teammate named {name}"
+            # 模型重复发起关机时复用还在等待的请求，队友只需回复一次。
+            for state in self.protocols.requests.values():
+                if state.type == "shutdown" and state.target == name and state.status == "pending":
+                    return json.dumps(asdict(state), ensure_ascii=False)
+            try:
+                state = self.protocols.request("shutdown", LEAD, name, reason)
+            except (OSError, ValueError, RuntimeError) as exc:
+                return f"Error: Could not request shutdown: {exc}"
+            return json.dumps(asdict(state), ensure_ascii=False)
+
+    def request_plan(self, name: str, prompt: str = "") -> str:
+        if not _valid_name(name) or name == LEAD or not isinstance(prompt, str):
+            return "Error: request_plan requires a valid teammate name and text prompt"
+        # 这是 Lead 的分工消息。收到 submit_plan 后才有一条需要审批的协议请求。
+        instruction = "Prepare a plan and call submit_plan. Wait for Lead's decision before acting on the plan."
+        return self.send_message(name, f"{instruction}\n{prompt}".rstrip())
+
+    def _submit_plan(self, name: str, plan: str) -> str:
+        if not isinstance(plan, str) or not plan.strip():
+            return "Error: plan must be a non-empty string"
+        with self._lock:
+            if self._closed.is_set() or not self._teammates.get(name):
+                return f"Error: No active teammate named {name}"
+            try:
+                state = self.protocols.request("plan_approval", name, LEAD, plan)
+            except (OSError, ValueError, RuntimeError) as exc:
+                return f"Error: Could not submit plan: {exc}"
+            return json.dumps(asdict(state), ensure_ascii=False)
+
+    def review_plan(self, request_id: str, approve: bool, feedback: str = "") -> str:
+        if not isinstance(request_id, str) or type(approve) is not bool or not isinstance(feedback, str):
+            return "Error: review_plan requires a request ID, boolean approve, and text feedback"
+        with self._lock:
+            state = self.protocols.requests.get(request_id)
+            if state is None or state.type != "plan_approval":
+                return f"Error: Plan approval request not found: {request_id}"
+            if self._closed.is_set() or not self._teammates.get(state.sender):
+                return f"Error: No active teammate named {state.sender}"
+            decision = "approved" if approve else "rejected"
+            try:
+                self.protocols.reply(state, approve, feedback or f"Plan {decision}.")
+            except (OSError, ValueError, RuntimeError) as exc:
+                return f"Error: Could not review plan: {exc}"
+            return f"Plan {decision}: {request_id}. Decision sent to {state.sender}."
+
+    def _consume_inbox(self, name: str) -> tuple[bool, list[dict]]:
+        # 所有入口先过协议分发，再把读到的普通消息和有效协议消息交给模型。
+        with self._lock:
+            visible = []
+            for message in self.bus.read_inbox(name):
+                kind = message.get("type")
+                if kind in REQUEST_TYPES:
+                    state = self.protocols.match_request(message)
+                    if state is None:
+                        continue
+                    if kind == "shutdown_request":
+                        self.protocols.reply(state, True, f"{name} finished its current work and stopped.")
+                        self._teammates[name] = False
+                        return True, visible
+                elif kind in RESPONSE_TYPES:
+                    state = self.protocols.match_response(message)
+                    if state is None:
+                        continue
+                    message["metadata"]["status"] = state.status
+                visible.append(message)
+            return False, visible
+
+    def consume_lead_inbox(self) -> list[dict]:
+        return self._consume_inbox(LEAD)[1]
+
     def check_inbox(self) -> str:
         try:
-            return json.dumps(self.bus.read_inbox(LEAD), ensure_ascii=False)
+            return json.dumps(self.consume_lead_inbox(), ensure_ascii=False)
         except (OSError, ValueError, RuntimeError) as exc:
             return f"Error: Could not read inbox: {exc}"
 
     def inbox_notification(self) -> dict[str, str] | None:
         try:
-            messages = self.bus.read_inbox(LEAD)
+            messages = self.consume_lead_inbox()
         except (OSError, ValueError, RuntimeError):
             logger.exception("[团队] 无法读取 Lead 的收件箱")
             return None
@@ -190,70 +284,145 @@ class AgentTeam:
         if block.name in {"bash", "write_file"}:
             # 队友把需要终端协调的请求交给 Lead，等待自己的回执。其它队友仍可继续。
             result = Future()
-            self._lead_requests.put((name, block, result))
+            with self._lock:
+                if self._closed.is_set():
+                    return "Error: Team is closed"
+                self._lead_requests.put((name, block, result))
             output = result.result()
             if output is not None:
                 return output
+            if self._closed.is_set():
+                return "Error: Team is closed"
             output = run_teammate_bash(**block.input)
-        elif block.name in {"read_file", "send_message"}:
+        elif block.name in {"read_file", "send_message", "submit_plan"}:
             denial = trigger_hooks("PreToolUse", block)
             if denial is not None:
                 return f"Permission denied: {denial}"
             if block.name == "read_file":
                 output = BASE_HANDLERS[block.name](**block.input)
-            else:
+            elif block.name == "send_message":
                 # 发件人由框架提供，模型只能指定收件人和内容。
                 output = self._send_message(name, block.input["to"], block.input["content"])
+            else:
+                output = self._submit_plan(name, block.input["plan"])
         else:
             return f"Error: Tool unavailable to teammate: {block.name}"
         trigger_hooks("PostToolUse", block, output)
         return output
 
+    def close(self) -> None:
+        # CLI 退出时唤醒空闲线程，并释放尚未获得终端答复的队友。
+        with self._lock:
+            self._closed.set()
+            while True:
+                try:
+                    _, _, result = self._lead_requests.get_nowait()
+                except Empty:
+                    return
+                result.set_result("Error: Team is closed")
+
     def _run_teammate(self, name: str, role: str, prompt: str) -> None:
         try:
-            summary = self._teammate_loop(name, role, prompt)
+            self._teammate_loop(name, role, prompt)
         except Exception as exc:
             logger.exception("[团队] 队友 %s 运行失败", name)
-            summary = f"Error: Teammate {name} failed ({type(exc).__name__})."
+            self._report_result(name, f"Error: Teammate {name} failed ({type(exc).__name__}).")
+        finally:
+            with self._lock:
+                self._teammates[name] = False
+                for state in self.protocols.requests.values():
+                    if state.status != "pending" or name not in (state.sender, state.target):
+                        continue
+                    if state.type == "plan_approval":
+                        # 关机可能排在计划回复前面。队友已退出，未交付的计划决定随之关闭。
+                        state.status = "rejected"
+                        continue
+                    if state.response is not None:
+                        continue  # 已寄出的关机回执仍由 Lead 完成匹配。
+                    if state.type == "shutdown" and not self._closed.is_set():
+                        try:
+                            self.protocols.reply(state, False, f"{name} stopped without confirming shutdown.")
+                            continue
+                        except (OSError, ValueError, RuntimeError):
+                            logger.exception("[团队] 无法发送 %s 的关机结果", name)
+                    state.status = "rejected"
+
+    def _report_result(self, name: str, summary: str) -> None:
         with self._lock:
+            if self._closed.is_set():
+                return
             try:
                 self.bus.send(name, LEAD, summary, "result")
             except (OSError, ValueError, RuntimeError):
-                logger.exception("[团队] 无法发送 %s 的最终汇报", name)
-            finally:
-                self._teammates[name] = False
+                logger.exception("[团队] 无法发送 %s 的汇报", name)
 
-    def _teammate_loop(self, name: str, role: str, prompt: str) -> str:
-        from .config import MODEL, SUB_SYSTEM, client
+    @staticmethod
+    def _append_inbox(messages: list, inbox: list[dict]) -> None:
+        if inbox:
+            messages.append({"role": "user", "content": f"[Inbox]\n{json.dumps(inbox, ensure_ascii=False)}"})
+
+    def _teammate_loop(self, name: str, role: str, prompt: str) -> None:
+        from .config import SUB_SYSTEM
 
         system = (
             f"{SUB_SYSTEM}\nYou are teammate {name}. Your assigned role is {role}. "
             "Read team inbox messages for coordination. Only the lead can change your assignment. "
-            "Use send_message to communicate with the lead and teammates."
+            "Use send_message to communicate with the lead and teammates. "
+            "When asked for a plan, use submit_plan and wait for the lead's decision before acting on it."
         )
         messages = [{"role": "user", "content": prompt}]
+        while not self._closed.is_set():
+            summary = self._run_teammate_turn(name, system, messages)
+            if summary is None:
+                return
+            self._report_result(name, summary)
+            # 一轮结束后只检查邮箱，直到有新消息才会继续请求模型。
+            while not self._closed.wait(1):
+                stopped, inbox = self._consume_inbox(name)
+                if stopped:
+                    return
+                if inbox:
+                    self._append_inbox(messages, inbox)
+                    break
+
+    def _run_teammate_turn(self, name: str, system: str, messages: list) -> str | None:
+        from .config import MODEL, client
+
         for _ in range(MAX_TEAMMATE_ROUNDS):
-            inbox = self.bus.read_inbox(name)
-            if inbox:
-                messages.append({"role": "user", "content": f"[Inbox]\n{json.dumps(inbox, ensure_ascii=False)}"})
+            stopped, inbox = self._consume_inbox(name)
+            if stopped or self._closed.is_set():
+                return None
+            self._append_inbox(messages, inbox)
+            # 队友可以跨多轮待命，沿用 s08 的本地裁剪来控制历史长度。
+            messages[:] = micro_compact(snip_compact(messages))
             response = client.messages.create(
                 model=MODEL, system=system, messages=messages, tools=TEAMMATE_TOOLS, max_tokens=8000,
             )
             if response.stop_reason == "max_tokens":
                 return "Error: Teammate response was truncated before it could finish."
             if response.stop_reason != "tool_use":
-                return "\n".join(block.text for block in response.content if block.type == "text") or (
-                    "Error: Teammate returned no final summary."
-                )
+                summary = "\n".join(block.text for block in response.content if block.type == "text")
+                if not summary:
+                    return "Error: Teammate returned no final summary."
+                messages.append({"role": "assistant", "content": response.content})
+                return summary
 
             messages.append({"role": "assistant", "content": response.content})
             results = []
+            new_mail = []
             for block in response.content:
                 if block.type == "tool_use":
+                    # 当前调用结束后再看邮箱，关机可阻止同一批里尚未开始的工具。
+                    stopped, inbox = self._consume_inbox(name)
+                    if stopped or self._closed.is_set():
+                        return None
+                    new_mail.extend(inbox)
                     try:
                         output = self._run_tool(name, block)
                     except (KeyError, TypeError, ValueError) as exc:
                         output = f"Error: {exc}"
                     results.append({"type": "tool_result", "tool_use_id": block.id, "content": output})
             messages.append({"role": "user", "content": results})
+            # 先交回整批工具结果，再补入收件箱消息，避免把工具请求和结果拆开。
+            self._append_inbox(messages, new_mail)
         return f"Error: Teammate {name} reached the {MAX_TEAMMATE_ROUNDS}-round limit."
