@@ -7,9 +7,10 @@ from .compact import (
     MAX_REACTIVE_RETRIES, TOKEN_THRESHOLD, Compaction, estimate_token_count,
     is_context_size_error, micro_compact, snip_compact, tool_result_budget,
 )
-from .config import MODEL, build_system, client
+from .config import MODEL, client
 from .hooks import trigger_hooks
 from .memory import MemoryStore, inject_memories, turn_dialogue
+from .prompt import get_system_prompt, update_context
 from .tools import TOOL_HANDLERS, TOOLS
 from .tools.files import WORKDIR
 
@@ -56,7 +57,9 @@ def agent_loop(messages: list, compaction: Compaction | None = None):
     dialogue = None
     memory_text = ""
     catalog = memory_store.list_memory_files()
-    system = build_system(memory_store.read_index(catalog))
+    # s09 每轮先同步一次索引。s10 组装系统提示词时读磁盘上的索引文件。
+    memory_store.read_index(catalog)
+    memory_index = memory_store.directory / "MEMORY.md"
     if user_message and user_message["role"] == "user" and isinstance(user_message["content"], str):
         dialogue = turn_dialogue(compaction.transcript, user_message)
         memory_text = memory_store.load_memories(query_memory, dialogue, catalog)
@@ -81,8 +84,11 @@ def agent_loop(messages: list, compaction: Compaction | None = None):
 
         # messages 带着之前的对话和工具结果。tools 告诉模型有哪些工具、各自接受哪些参数。
         # max_tokens 限制本次回复的长度，token 是模型处理文本的单位。
+        # 每次请求前取当前状态。工具运行后索引可能已经变化；状态相同则复用上次拼好的字符串。
+        context = update_context(TOOLS, memory_index)
         request = dict(
-            model=MODEL, system=system, messages=inject_memories(messages, user_message, memory_text),
+            model=MODEL, system=get_system_prompt(context),
+            messages=inject_memories(messages, user_message, memory_text),
             tools=TOOLS, max_tokens=8000,
         )
         try:
@@ -96,6 +102,8 @@ def agent_loop(messages: list, compaction: Compaction | None = None):
                 raise
             reactive_retries += 1
             request["messages"] = inject_memories(messages, user_message, memory_text)
+            request["system"] = get_system_prompt(update_context(TOOLS, memory_index))
+            request["tools"] = TOOLS
             response = client.messages.create(**request)
 
         # 刚拿到回复时就写入日志，方便回看模型为何停下，以及它返回了哪些内容块。
@@ -116,8 +124,8 @@ def agent_loop(messages: list, compaction: Compaction | None = None):
                 # Stop 回调返回提示时，把它当成一条新消息。continue 回到本函数顶部再请求模型。
                 compaction.record(messages, {"role": "user", "content": follow_up})
                 continue
-            # 工具和 Stop 回调都处理完，用户这一轮才真正结束。只在这里提取、整理一次，
-            # 新索引留到下一条用户输入再读，这一轮所有请求用的是同一份 SYSTEM。
+            # 工具和 Stop 回调都处理完，用户这一轮才真正结束。
+            # 这里提取和整理产生的新索引，会在主 Agent 下次请求模型时读到。
             if dialogue is not None:
                 memory_store.extract_memories(query_memory, dialogue)
                 memory_store.consolidate_memories(query_memory)
