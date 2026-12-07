@@ -10,7 +10,8 @@ from .compact import (
 )
 from .config import FALLBACK_MODEL, MODEL, client
 from .cron import CRON_TOOLS, CronScheduler
-from .hooks import trigger_hooks
+from .hooks import pre_tool_use, trigger_hooks
+from .mcp import MCPRegistry
 from .memory import MemoryStore, inject_memories, turn_dialogue
 from .prompt import get_system_prompt, update_context
 from .recovery import CONTINUATION_PROMPT, MAX_RECOVERY_RETRIES, RecoveryState, api_status, request_message
@@ -54,6 +55,7 @@ def query_memory(instructions: str, data: str, max_tokens: int) -> str:
 def agent_loop(
     messages: list, compaction: Compaction | None = None, *, background: BackgroundTasks | None = None,
     scheduler: CronScheduler | None = None, scheduled: bool = False, team: AgentTeam | None = None,
+    mcp: MCPRegistry | None = None,
 ) -> str:
     # messages 就是 main.py 传进来的 history。切片赋值让调用方也能看到压缩后的列表。
     # 例如问「有哪些 Python 文件」，模型可能先请求 glob，收到文件列表后才写最终回答。
@@ -61,18 +63,20 @@ def agent_loop(
         compaction = Compaction(messages)
     if background is None:
         background = BackgroundTasks()
-    session_handlers = dict(WORKTREE_HANDLERS)
-    request_tools = [*TOOLS, *WORKTREE_TOOLS]
+    if mcp is None:
+        mcp = MCPRegistry()
+    builtin_handlers = {**TOOL_HANDLERS, **WORKTREE_HANDLERS}
+    builtin_tools = [*TOOLS, *WORKTREE_TOOLS]
     if scheduler is not None:
         # 这三个函数需要当前 CLI 的调度器，和无会话状态的工具分开绑定。
-        session_handlers.update({
+        builtin_handlers.update({
             "schedule_cron": scheduler.schedule_job,
             "list_crons": scheduler.list_jobs,
             "cancel_cron": scheduler.cancel_job,
         })
-        request_tools = [*request_tools, *CRON_TOOLS]
+        builtin_tools.extend(CRON_TOOLS)
     if team is not None:
-        session_handlers.update({
+        builtin_handlers.update({
             "spawn_teammate": team.spawn_teammate_thread,
             "send_message": team.send_message,
             "check_inbox": team.check_inbox,
@@ -80,7 +84,7 @@ def agent_loop(
             "request_plan": team.request_plan,
             "review_plan": team.review_plan,
         })
-        request_tools = [*request_tools, *TEAM_TOOLS]
+        builtin_tools.extend(TEAM_TOOLS)
     if scheduled:
         job = scheduler.take_due_job() if scheduler is not None else None
         if job is None:
@@ -141,7 +145,8 @@ def agent_loop(
         # messages 带着之前的对话和工具结果。tools 告诉模型有哪些工具、各自接受哪些参数。
         # max_tokens 限制本次回复的长度，token 是模型处理文本的单位。
         # 每次请求前取当前状态。工具运行后索引可能已经变化；状态相同则复用上次拼好的字符串。
-        context = update_context(request_tools, memory_index)
+        request_tools, handlers = mcp.assemble_tool_pool(builtin_tools, builtin_handlers)
+        context = update_context(request_tools, memory_index, mcp.connected_servers)
         request = dict(
             system=get_system_prompt(context),
             messages=inject_memories(messages, user_message, memory_text),
@@ -221,7 +226,8 @@ def agent_loop(
             if block.type == "tool_use":
                 # 例如 block.name 是 "glob"，block.input 是 {"pattern": "**/*.py"}。
                 # 把整个请求交给执行前的 hook，由权限回调决定能否执行。
-                denial_reason = trigger_hooks("PreToolUse", block)
+                requires_confirmation = block.name in handlers and mcp.requires_confirmation(block.name)
+                denial_reason = pre_tool_use(block, reason="MCP 工具可能删除数据" if requires_confirmation else None)
                 is_compact = denial_reason is None and block.name == "compact"
                 if denial_reason is None:
                     if is_compact:
@@ -240,11 +246,9 @@ def agent_loop(
                             # 后台开关由主循环处理，同步执行函数仍然只收 command。
                             tool_input = {"command": tool_input["command"]}
                         try:
-                            handler = session_handlers.get(block.name) or TOOL_HANDLERS[block.name]
-                            output = handler(**tool_input)
+                            handler = handlers.get(block.name)
+                            output = handler(**tool_input) if handler is not None else f"Error: Tool unavailable: {block.name}"
                         except TypeError as exc:
-                            if block.name not in session_handlers:
-                                raise
                             output = f"Error: {exc}"
                         except APIError as exc:
                             # task 的子模型请求失败也要填回本次工具结果，保留调用 ID 配对。

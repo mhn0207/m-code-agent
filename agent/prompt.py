@@ -26,7 +26,7 @@ PROMPT_SECTIONS = {
 _last_prompt: tuple[str, str] | None = None
 
 
-def update_context(tools: list[dict], memory_index: Path) -> dict:
+def update_context(tools: list[dict], memory_index: Path, connected_servers: tuple[str, ...] = ()) -> dict:
     # 用同一份 tools 构造请求和提示词。compact 也在这份清单里，由主循环单独处理。
     enabled_tools = [tool["name"] for tool in tools]
     memories = ""
@@ -41,6 +41,7 @@ def update_context(tools: list[dict], memory_index: Path) -> dict:
         "workspace": str(WORKDIR),
         "memories": memories,
         "skills": list_skills() if "load_skill" in enabled_tools else "",
+        "connected_servers": connected_servers,
     }
 
 
@@ -60,6 +61,8 @@ def assemble_system_prompt(context: dict) -> str:
         )
     if context.get("skills"):
         tools += f"\n\nSkills available:\n{context['skills']}\nUse load_skill for full details when needed."
+    if context.get("connected_servers"):
+        tools += f"\nConnected MCP servers: {', '.join(context['connected_servers'])}."
 
     # 三段始终存在。s09 的记忆正文仍随用户消息发送，这里按需放索引。
     sections = [

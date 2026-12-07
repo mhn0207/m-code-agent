@@ -26,6 +26,7 @@ from agent.console import EXIT_WORDS, ConsoleInput
 from agent.cron import CronScheduler
 from agent.hooks import trigger_hooks
 from agent.loop import agent_loop
+from agent.mcp import MCPRegistry
 from agent.permissions import confirmation_input
 from agent.team import AgentTeam
 from agent.tools.files import WORKDIR
@@ -60,6 +61,7 @@ def run_session(scheduler: CronScheduler, console: ConsoleInput, team: AgentTeam
     compaction = Compaction()
     # 下一条用户输入也能收到同一会话里的后台完成通知。
     background = BackgroundTasks()
+    mcp = MCPRegistry()
     while True:
         try:
             query = console.read_query(timeout=0.2)
@@ -70,13 +72,15 @@ def run_session(scheduler: CronScheduler, console: ConsoleInput, team: AgentTeam
                 continue
             # 手动和定时回合都在主线程执行。Agent 忙时，调度器继续排队，等它空闲再交付。
             print("\n[定时任务] 开始处理。", flush=True)
-            answer = agent_loop(history, compaction, background=background, scheduler=scheduler, scheduled=True, team=team)
+            answer = agent_loop(
+                history, compaction, background=background, scheduler=scheduler, scheduled=True, team=team, mcp=mcp,
+            )
         else:
             if query is None or query.strip().lower() in EXIT_WORDS:
                 break
             trigger_hooks("UserPromptSubmit", query)
             compaction.record(history, {"role": "user", "content": query})
-            answer = agent_loop(history, compaction, background=background, scheduler=scheduler, team=team)
+            answer = agent_loop(history, compaction, background=background, scheduler=scheduler, team=team, mcp=mcp)
 
         if answer:
             print(answer)

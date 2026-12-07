@@ -10,6 +10,7 @@ from .tools.files import safe_path
 
 logger = logging.getLogger(__name__)
 confirmation_input: ContextVar[Callable[[str], str] | None] = ContextVar("confirmation_input", default=None)
+confirmation_reason: ContextVar[str | None] = ContextVar("confirmation_reason", default=None)
 
 def targets_existing_file(args: dict) -> bool:
     # args 是模型传来的参数，例如 {"path": "notes.txt", "content": "你好"}。
@@ -80,7 +81,7 @@ def check_permission(tool_name: str, args: dict) -> str | None:
             if reason is not None:
                 return block_tool(tool_name, reason)
 
-        reason = check_rules(tool_name, args)
+        reason = check_rules(tool_name, args) or confirmation_reason.get()
     except (KeyError, OSError, TypeError, ValueError) as exc:
         # 缺少必填参数、路径越界等检查错误会转成拒绝原因，循环仍能回传一次工具结果。
         return block_tool(tool_name, str(exc))

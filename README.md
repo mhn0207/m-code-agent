@@ -120,6 +120,12 @@ Lead 可以先创建任务，再用 `create_worktree(name, task_id)` 从当前 G
 
 `keep_worktree(name)` 保留目录和分支供审阅。任务完成后，`remove_worktree(name)` 可以清理目录及分支，并解除任务绑定。目录有文件改动或分支有当前 `HEAD` 未包含的提交时，删除需要传入 `discard_changes=true` 并在终端确认。生命周期记录保存在 `.worktrees/events.jsonl`。
 
+## s19 MCP 模拟工具
+
+可以输入「连接 `docs`，搜索和 worktree 有关的示例」。Lead 用 `connect_mcp(name="docs")` 发现工具。下一次模型请求就能调用 `mcp__docs__search(query="worktree")`。连接保留到 CLI 退出，组队模式下也由 Lead 调用。系统提示词会随已连接服务和工具清单更新。
+
+`docs` 是进程内的模拟服务，数据来自内置的示例文档。`mcp__docs__delete_document(document_id)` 会在终端请求确认，获准后只删除当前会话的样例数据。
+
 ## 配置
 
 在 `.env` 中填写：

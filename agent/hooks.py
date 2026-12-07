@@ -3,7 +3,7 @@
 import logging
 from collections.abc import Callable
 
-from .permissions import check_permission
+from .permissions import check_permission, confirmation_reason
 from .tools.files import WORKDIR
 
 
@@ -33,6 +33,15 @@ def trigger_hooks(event: str, *args) -> str | None:
         if result is not None:
             return result
     return None
+
+
+def pre_tool_use(block, *, reason: str | None = None) -> str | None:
+    # 动态工具的确认原因来自本次工具池，沿用已有的权限 hook 和终端确认。
+    token = confirmation_reason.set(reason)
+    try:
+        return trigger_hooks("PreToolUse", block)
+    finally:
+        confirmation_reason.reset(token)
 
 
 def prompt_log_hook(_query: str) -> None:
