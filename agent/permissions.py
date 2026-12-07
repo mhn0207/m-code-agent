@@ -1,12 +1,15 @@
 # 工具执行前的权限判断。先查必须拒绝的命令和参数，再判断是否需要用户确认。
 # check_permission 的结果会经 PreToolUse 回到 agent_loop，由循环决定是否调用工具。
 import logging
+from collections.abc import Callable
+from contextvars import ContextVar
 
 from .tools.bash import check_deny_list
 from .tools.files import safe_path
 
 
 logger = logging.getLogger(__name__)
+confirmation_input: ContextVar[Callable[[str], str] | None] = ContextVar("confirmation_input", default=None)
 
 def targets_existing_file(args: dict) -> bool:
     # args 是模型传来的参数，例如 {"path": "notes.txt", "content": "你好"}。
@@ -45,7 +48,9 @@ def ask_user(tool_name: str, args: dict, reason: str) -> str:
     print(f"\n[需要确认] {reason}")
     print(f"   工具 {tool_name}({args})")
     try:
-        choice = input("   是否允许？[y/N] ").strip().lower()
+        # CLI 可以先交接普通输入的读取权，再发确认提示。其他调用方继续用普通 input。
+        read_confirmation = confirmation_input.get() or input
+        choice = read_confirmation("   是否允许？[y/N] ").strip().lower()
     except (EOFError, KeyboardInterrupt):
         # 输入结束或用户按 Ctrl+C，都按拒绝处理。
         print()

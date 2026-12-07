@@ -7,3 +7,5 @@ __pycache__/
 /.transcripts/
 /.memory/
 /.tasks/
+/.scheduled_tasks.json
+/.scheduled_tasks.lock

@@ -17,11 +17,16 @@ import logging
 from datetime import datetime
 from os import getpid
 from pathlib import Path
+from queue import Empty
 
 from agent.background import BackgroundTasks
 from agent.compact import Compaction
+from agent.console import EXIT_WORDS, ConsoleInput
+from agent.cron import CronScheduler
 from agent.hooks import trigger_hooks
 from agent.loop import agent_loop
+from agent.permissions import confirmation_input
+from agent.tools.files import WORKDIR
 
 
 def start_session_log() -> Path:
@@ -45,12 +50,8 @@ def start_session_log() -> Path:
     logger.info("[会话开始]")
     return log_path
 
-# 直接运行 python main.py 时，Python 把 __name__ 设为 "__main__"，进入交互模式。
-if __name__ == "__main__":
-    log_path = start_session_log()
-    print("Agent Loop")
-    print(f"日志文件 {log_path}")
-    print("输入问题，回车发送。输入 q 退出。\n")
+
+def run_session(scheduler: CronScheduler, console: ConsoleInput) -> None:
     # history 是下一次准备交给模型的历史，agent_loop 可以原地缩短它。
     history = []
     # 整个 CLI 会话共用一个 Compaction，原始消息和摘要连续失败次数都在这里累计。
@@ -59,20 +60,39 @@ if __name__ == "__main__":
     background = BackgroundTasks()
     while True:
         try:
-            # \033 开头的转义序列让终端把输入提示显示成青色，最后恢复默认颜色。
-            query = input("\033[36mm >> \033[0m")
-        except (EOFError, KeyboardInterrupt):
-            # 输入流结束或用户按 Ctrl+C 时，退出外层循环。
-            break
-        # 去空白和转小写只用于判断退出。下面存入历史时仍使用原始输入。
-        if query.strip().lower() in ("q", "exit", ""):
-            break
+            query = console.read_query(timeout=0.2)
+        except Empty:
+            if not scheduler.has_due_job():
+                continue
+            # 手动和定时回合都在主线程执行。Agent 忙时，调度器继续排队，等它空闲再交付。
+            print("\n[定时任务] 开始处理。", flush=True)
+            answer = agent_loop(history, compaction, background=background, scheduler=scheduler, scheduled=True)
+        else:
+            if query is None or query.strip().lower() in EXIT_WORDS:
+                break
+            trigger_hooks("UserPromptSubmit", query)
+            compaction.record(history, {"role": "user", "content": query})
+            answer = agent_loop(history, compaction, background=background, scheduler=scheduler)
 
-        # 先触发提交事件，再把原始输入同时记入 history 和 compaction.transcript。
-        trigger_hooks("UserPromptSubmit", query)
-        compaction.record(history, {"role": "user", "content": query})
-        # main.py 的循环负责接收下一句，agent_loop 的循环负责处理这一句。
-        answer = agent_loop(history, compaction, background=background)
         if answer:
             print(answer)
         print()
+
+
+if __name__ == "__main__":
+    log_path = start_session_log()
+    print("Agent Loop")
+    print(f"日志文件 {log_path}")
+    print("输入问题，回车发送。输入 q 退出。\n")
+    scheduler = CronScheduler(WORKDIR / ".scheduled_tasks.json")
+    console = ConsoleInput()
+    token = confirmation_input.set(console.confirm)
+    try:
+        with scheduler.running():
+            if scheduler.durable_error:
+                print(f"持久定时任务暂不可用：{scheduler.durable_error}")
+            run_session(scheduler, console)
+    except KeyboardInterrupt:
+        pass
+    finally:
+        confirmation_input.reset(token)

@@ -1,6 +1,5 @@
 # s12 持久任务。每个任务单独保存为 JSON，重启后仍可按 ID 查询和继续。
 import json
-import os
 import re
 from contextlib import contextmanager
 from dataclasses import asdict, dataclass
@@ -9,7 +8,7 @@ from pathlib import Path
 from time import time
 from uuid import uuid4
 
-from ..storage import atomic_write
+from ..storage import atomic_write, file_lock
 from .files import WORKDIR
 
 
@@ -48,16 +47,7 @@ def _task_lock():
     directory.mkdir(exist_ok=True)
     # 同一个项目的 CLI 共用这把锁。检查状态和保存必须连在一起，否则两个终端可能同时认领。
     # 用操作系统的文件锁。进程关闭文件或退出时锁会释放，空的 .lock 文件可以继续复用。
-    with _local_path(directory / ".lock").open("a+b") as lock:
-        lock.seek(0)
-        if os.name == "nt":
-            import msvcrt
-
-            msvcrt.locking(lock.fileno(), msvcrt.LK_LOCK, 1)
-        else:
-            import fcntl
-
-            fcntl.flock(lock.fileno(), fcntl.LOCK_EX)
+    with file_lock(_local_path(directory / ".lock")):
         yield
 
 

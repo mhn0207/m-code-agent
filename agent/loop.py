@@ -9,6 +9,7 @@ from .compact import (
     is_context_size_error, micro_compact, snip_compact, tool_result_budget,
 )
 from .config import FALLBACK_MODEL, MODEL, client
+from .cron import CRON_TOOLS, CronScheduler
 from .hooks import trigger_hooks
 from .memory import MemoryStore, inject_memories, turn_dialogue
 from .prompt import get_system_prompt, update_context
@@ -50,6 +51,7 @@ def query_memory(instructions: str, data: str, max_tokens: int) -> str:
 
 def agent_loop(
     messages: list, compaction: Compaction | None = None, *, background: BackgroundTasks | None = None,
+    scheduler: CronScheduler | None = None, scheduled: bool = False,
 ) -> str:
     # messages 就是 main.py 传进来的 history。切片赋值让调用方也能看到压缩后的列表。
     # 例如问「有哪些 Python 文件」，模型可能先请求 glob，收到文件列表后才写最终回答。
@@ -57,6 +59,23 @@ def agent_loop(
         compaction = Compaction(messages)
     if background is None:
         background = BackgroundTasks()
+    cron_handlers = {}
+    request_tools = TOOLS
+    if scheduler is not None:
+        # 这三个函数需要当前 CLI 的调度器，和无会话状态的工具分开绑定。
+        cron_handlers = {
+            "schedule_cron": scheduler.schedule_job,
+            "list_crons": scheduler.list_jobs,
+            "cancel_cron": scheduler.cancel_job,
+        }
+        request_tools = [*TOOLS, *CRON_TOOLS]
+    if scheduled:
+        job = scheduler.take_due_job() if scheduler is not None else None
+        if job is None:
+            return ""
+        # 调度线程交过来的只是提示词。这里开启普通模型回合，工具权限仍由原来的 hook 处理。
+        logger.info("[定时任务] 交付 %s", job.id)
+        compaction.record(messages, {"role": "user", "content": f"[Scheduled {job.id}] {job.prompt}"})
     # CLI 先把本轮用户原话追加到两份历史。进入工具循环前保留原始输入及近期对话，
     # 即使 s08 在本轮把它们摘要掉，提取器仍能看到例如「以后缩进用 tab」这样的原话。
     user_message = messages[-1] if messages else None
@@ -104,11 +123,11 @@ def agent_loop(
         # messages 带着之前的对话和工具结果。tools 告诉模型有哪些工具、各自接受哪些参数。
         # max_tokens 限制本次回复的长度，token 是模型处理文本的单位。
         # 每次请求前取当前状态。工具运行后索引可能已经变化；状态相同则复用上次拼好的字符串。
-        context = update_context(TOOLS, memory_index)
+        context = update_context(request_tools, memory_index)
         request = dict(
             system=get_system_prompt(context),
             messages=inject_memories(messages, user_message, memory_text),
-            tools=TOOLS,
+            tools=request_tools,
         )
         try:
             response = request_message(request_client, request, recovery)
@@ -165,7 +184,7 @@ def agent_loop(
                 continue
             # 工具和 Stop 回调都处理完，用户这一轮才真正结束。
             # 这里提取和整理产生的新索引，会在主 Agent 下次请求模型时读到。
-            if dialogue is not None:
+            if dialogue is not None and not scheduled:
                 memory_store.extract_memories(query_memory, dialogue)
                 memory_store.consolidate_memories(query_memory)
             # 一次用户输入可能有多个续写片段。终端收到完整拼接结果，历史仍按原来的消息保存。
@@ -198,7 +217,12 @@ def agent_loop(
                             # 后台开关由主循环处理，同步执行函数仍然只收 command。
                             tool_input = {"command": tool_input["command"]}
                         try:
-                            output = TOOL_HANDLERS[block.name](**tool_input)
+                            handler = cron_handlers.get(block.name) or TOOL_HANDLERS[block.name]
+                            output = handler(**tool_input)
+                        except TypeError as exc:
+                            if block.name not in cron_handlers:
+                                raise
+                            output = f"Error: {exc}"
                         except APIError as exc:
                             # task 的子模型请求失败也要填回本次工具结果，保留调用 ID 配对。
                             logger.error("[工具请求失败] %s %s", block.name, exc)
