@@ -30,6 +30,12 @@ python main.py
 
 处理同一条用户输入时，连续三个模型回复都没调用 `todo_write`，Agent 会在下一次请求模型前追加 `<reminder>Update your todos.</reminder>`。
 
+## s06 子 Agent
+
+主 Agent 可以用 `task` 委派一个子任务，并在 `description` 里写清目标和必要背景。子 Agent 从这段描述开始，最多请求模型 30 轮，只把最终摘要回传给主 Agent。
+
+子 Agent 和主 Agent 使用同一个工作目录，文件改动会保留。子 Agent 只使用 `bash`、`read_file`、`write_file`、`edit_file` 和 `glob`，工具执行仍走原有权限检查。
+
 ## 配置
 
 在 `.env` 中填写：

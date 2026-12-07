@@ -30,3 +30,9 @@ SYSTEM = (
     "Preserve code, commands, file paths, and original error messages where needed. "
     "If a tool operation is denied, respect the decision and do not retry it through another tool or command."
 )
+
+SUB_SYSTEM = (
+    f"You are a coding subagent working at {os.getcwd()}. Complete the assigned task directly without delegating. "
+    "Return a concise final summary in Simplified Chinese. "
+    "If a tool operation is denied, respect the decision and do not retry it through another tool or command."
+)
