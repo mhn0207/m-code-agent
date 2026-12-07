@@ -52,6 +52,12 @@ def assemble_system_prompt(context: dict) -> str:
             "\nFor multi-step tasks, use todo_write to plan before using other tools "
             "and update task statuses as you work."
         )
+    if "list_tasks" in enabled_tools:
+        tools += (
+            "\nFor work that should survive a restart or has task dependencies, use the persistent task tools. "
+            "Use list_tasks and get_task to resume existing work. "
+            "Claim a task before starting it and complete it when the work is done."
+        )
     if context.get("skills"):
         tools += f"\n\nSkills available:\n{context['skills']}\nUse load_skill for full details when needed."
 

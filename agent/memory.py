@@ -3,11 +3,12 @@ import json
 import logging
 import re
 from pathlib import Path
-from tempfile import NamedTemporaryFile
 from uuid import uuid4
 
 import yaml
 from anthropic import APIError
+
+from .storage import atomic_write
 
 
 logger = logging.getLogger(__name__)
@@ -55,22 +56,9 @@ def _filename(name):
     return f"{slug}.md"
 
 
-def _atomic_write(path, text):
-    # 先把完整内容写到同目录的临时文件，再替换正式文件，避免留下写了一半的笔记或索引。
-    temporary = None
-    try:
-        with NamedTemporaryFile(dir=path.parent, delete=False, mode="w", encoding="utf-8", newline="\n") as output:
-            temporary = Path(output.name)
-            output.write(text)
-        temporary.replace(path)
-    finally:
-        if temporary is not None:
-            temporary.unlink(missing_ok=True)
-
-
 def _write_entry(path, metadata, body):
     header = yaml.safe_dump(metadata, allow_unicode=True, sort_keys=False, width=1_000)
-    _atomic_write(path, f"---\n{header}---\n\n{body.strip()}\n")
+    atomic_write(path, f"---\n{header}---\n\n{body.strip()}\n")
 
 
 def _read_entry(path, include_body=False):
@@ -171,7 +159,7 @@ class MemoryStore:
             if path.is_file() and path.read_text(encoding="utf-8").rstrip("\n") == index:
                 return index
             if catalog or path.is_file():
-                _atomic_write(path, index + "\n" if index else "")
+                atomic_write(path, index + "\n" if index else "")
         except (OSError, ValueError, RuntimeError):
             logger.warning("[记忆] 索引写入失败")
         return index
