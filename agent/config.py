@@ -5,6 +5,8 @@ import os
 from anthropic import Anthropic
 from dotenv import load_dotenv
 
+from .tools.skills import list_skills
+
 # 导入本模块时，把 .env 的键和值读进 os.environ（进程的环境变量字典）。
 # override=True 表示 .env 和当前环境里都有同名设置时，优先用 .env 的值。
 load_dotenv(override=True)
@@ -21,15 +23,22 @@ client = Anthropic(base_url=os.getenv("ANTHROPIC_BASE_URL"))
 # 这样启动时就能发现模型配置没填。
 MODEL = os.environ["MODEL_ID"]
 
-# SYSTEM 是给模型的长期指令，每次请求都会单独传给模型。
-# os.getcwd() 取当前工作目录，f 字符串将它填进花括号对应的位置。
-SYSTEM = (
-    f"You are a coding agent at {os.getcwd()}. Use tools to solve tasks. Act, don't explain. "
-    "For multi-step tasks, use todo_write to plan before using other tools and update task statuses as you work. "
-    "Always respond to the user in Simplified Chinese, regardless of the language of their input. "
-    "Preserve code, commands, file paths, and original error messages where needed. "
-    "If a tool operation is denied, respect the decision and do not retry it through another tool or command."
-)
+def build_system() -> str:
+    # SYSTEM 随每次主 Agent 请求发送。技能正文在调用 load_skill 后才进入对话。
+    system = (
+        f"You are a coding agent at {os.getcwd()}. Use tools to solve tasks. Act, don't explain. "
+        "For multi-step tasks, use todo_write to plan before using other tools and update task statuses as you work. "
+        "Always respond to the user in Simplified Chinese, regardless of the language of their input. "
+        "Preserve code, commands, file paths, and original error messages where needed. "
+        "If a tool operation is denied, respect the decision and do not retry it through another tool or command."
+    )
+    catalog = list_skills()
+    if catalog:
+        system += f"\n\nSkills available:\n{catalog}\nUse load_skill for full details when needed."
+    return system
+
+
+SYSTEM = build_system()
 
 SUB_SYSTEM = (
     f"You are a coding subagent working at {os.getcwd()}. Complete the assigned task directly without delegating. "

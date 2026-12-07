@@ -36,6 +36,12 @@ python main.py
 
 子 Agent 和主 Agent 使用同一个工作目录，文件改动会保留。子 Agent 只使用 `bash`、`read_file`、`write_file`、`edit_file` 和 `glob`，工具执行仍走原有权限检查。
 
+## s07 技能
+
+每个技能放在 `skills/<目录名>/SKILL.md`。文件开头用 YAML 定义 `name` 和 `description`，可参考 `skills/code-review/SKILL.md`。添加或修改技能后，重启程序刷新目录。
+
+主 Agent 的系统提示词每次只带技能名称和简介。调用 `load_skill` 时传注册名，例如 `code-review`，完整文件会作为工具结果进入当前对话。技能引用的其他资源可按需使用现有工具访问。
+
 ## 配置
 
 在 `.env` 中填写：
