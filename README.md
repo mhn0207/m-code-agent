@@ -43,6 +43,16 @@ MODEL_ID=your-model-id
 | 定时检查 | 在每个工作日上午 9 点运行 `git status`，保存这个计划。 |
 | 尝试 MCP | 连接 `docs`，找与 worktree 相关的样例文档。 |
 
+### 复现队友在 worktree 中修复代码
+
+完成上面的依赖安装和模型配置后，在 m-agent 根目录运行演示。脚本用真实模型启动一名队友，只允许它在演示任务中运行指定测试并修改示例文件。
+
+```powershell
+.\.venv\Scripts\python.exe -B examples/team_worktree_demo.py
+```
+
+每次运行都会创建独立的临时 Git 仓库。看到 `Verified:` 就表示脚本核对了认领记录、worktree 中先失败后通过的测试、队友汇报和主工作区状态。终端最后输出的 `report.json` 路径包含核验结果、worktree 路径和代码差异。
+
 ## 核心能力
 
 | 能力 | 本项目的实现 |
@@ -81,6 +91,8 @@ flowchart TD
 ```
 
 默认启用全部功能时，CLI 给主 Agent 提供 27 个内置工具，包含 `connect_mcp`。每次请求都会根据角色配置、会话组件和 MCP 连接状态生成工具清单。同步工具执行后运行 `PostToolUse`，后台工具在主循环收取完成结果时运行该回调。
+
+前台和队友的 Bash 工具会在输出前报告退出码或超时。后台 Bash 先返回任务编号，结束后再发送 `task_notification`，其中的 `status` 表示成功（`succeeded`）、失败（`failed`）或超时（`timed_out`）。即使命令没有输出或输出被截短，模型也能看到执行结果。
 
 ## 配置
 

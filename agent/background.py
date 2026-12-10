@@ -8,7 +8,7 @@ from xml.sax.saxutils import escape
 
 from .hooks import trigger_hooks
 from .settings import SETTINGS
-from .tools.bash import run_background_bash
+from .tools.bash import BashResult, run_background_bash
 
 
 logger = logging.getLogger(__name__)
@@ -38,12 +38,12 @@ class BackgroundTasks:
 
         def worker():
             try:
-                output = run_background_bash(command)
+                result = run_background_bash(command)
             except Exception as exc:
                 # 即使执行函数意外抛错，也给模型一条结束通知，避免它一直认为命令在跑。
                 logger.exception("[后台任务] %s 执行出错", bg_id)
-                output = f"Error: Background command failed ({type(exc).__name__})."
-            self._finished.put((bg_id, block, output))
+                result = BashResult("failed", f"Error: Background command failed ({type(exc).__name__}).")
+            self._finished.put((bg_id, block, result))
 
         try:
             # 权限检查已在主线程完成。daemon=True 让 CLI 退出时无需等待这个线程。
@@ -57,19 +57,19 @@ class BackgroundTasks:
         notifications = []
         while True:
             try:
-                bg_id, block, output = self._finished.get_nowait()
+                bg_id, block, result = self._finished.get_nowait()
             except Empty:
                 return notifications
             # 拿到真实输出后才触发 PostToolUse。回调仍由主线程执行。
-            trigger_hooks("PostToolUse", block, output)
-            preview = output[:PREVIEW_CHARS]
+            trigger_hooks("PostToolUse", block, result.render())
+            preview = result.render(PREVIEW_CHARS)
             logger.info("[后台任务] %s 结束，输出预览 %s", bg_id, preview)
             notifications.append({
                 "type": "text",
                 "text": (
                     "<task_notification>\n"
                     f"  <task_id>{bg_id}</task_id>\n"
-                    "  <status>completed</status>\n"
+                    f"  <status>{result.status}</status>\n"
                     f"  <command>{escape(block.input['command'])}</command>\n"
                     f"  <summary>{escape(preview)}</summary>\n"
                     "</task_notification>"
