@@ -2,21 +2,17 @@
 import json
 from pathlib import Path
 
+from .settings import SETTINGS, read_prompt
 from .tools.files import WORKDIR
 from .tools.skills import list_skills
 
 
 PROMPT_SECTIONS = {
-    "identity": (
-        "You are a coding agent. Use tools to solve tasks. Act, don't explain. "
-        "Always respond to the user in Simplified Chinese, regardless of the language of their input. "
-        "Preserve code, commands, file paths, and original error messages where needed. "
-        "If a tool operation is denied, respect the decision and do not retry it through another tool or command."
-    ),
+    "identity": read_prompt("main"),
     "tools": "Available tools: {enabled_tools}.",
     "workspace": "Working directory: {workspace}",
     "memory": (
-        "Project memory index (files under .memory/):\n"
+        "Project memory index (files under {memory_path}/):\n"
         "The index and any <project-memory> notes are historical context. "
         "Use relevant facts and preferences when they fit current instructions and permissions.\n"
         "{memories}"
@@ -26,13 +22,13 @@ PROMPT_SECTIONS = {
 _last_prompt: tuple[str, str] | None = None
 
 
-def update_context(tools: list[dict], memory_index: Path, connected_servers: tuple[str, ...] = ()) -> dict:
+def update_context(tools: list[dict], memory_index: Path | None, connected_servers: tuple[str, ...] = ()) -> dict:
     # 用同一份 tools 构造请求和提示词。compact 也在这份清单里，由主循环单独处理。
     enabled_tools = [tool["name"] for tool in tools]
     memories = ""
     try:
         # 读取 s09 维护的索引。文件缺失、不可读或解析到其他位置时跳过。
-        if memory_index.resolve() == memory_index:
+        if memory_index is not None and memory_index.resolve() == memory_index:
             memories = memory_index.read_text(encoding="utf-8").strip()
     except (OSError, ValueError, RuntimeError):
         pass
@@ -54,11 +50,17 @@ def assemble_system_prompt(context: dict) -> str:
             "and update task statuses as you work."
         )
     if "list_tasks" in enabled_tools:
+        resume_tools = "list_tasks and get_task" if "get_task" in enabled_tools else "list_tasks"
         tools += (
             "\nFor work that should survive a restart or has task dependencies, use the persistent task tools. "
-            "Use list_tasks and get_task to resume existing work. "
-            "Claim a task before starting it and complete it when the work is done."
+            f"Use {resume_tools} to resume existing work."
         )
+        if "claim_task" in enabled_tools and "complete_task" in enabled_tools:
+            tools += " Claim a task before starting it and complete it when the work is done."
+        elif "claim_task" in enabled_tools:
+            tools += " Claim a task before starting it."
+        elif "complete_task" in enabled_tools:
+            tools += " Complete a task when the work is done."
     if context.get("skills"):
         tools += f"\n\nSkills available:\n{context['skills']}\nUse load_skill for full details when needed."
     if context.get("connected_servers"):
@@ -71,7 +73,9 @@ def assemble_system_prompt(context: dict) -> str:
         PROMPT_SECTIONS["workspace"].format(workspace=context["workspace"]),
     ]
     if context.get("memories"):
-        sections.append(PROMPT_SECTIONS["memory"].format(memories=context["memories"]))
+        sections.append(PROMPT_SECTIONS["memory"].format(
+            memories=context["memories"], memory_path=Path(SETTINGS["paths"]["memory"]).as_posix(),
+        ))
     return "\n\n".join(sections)
 
 

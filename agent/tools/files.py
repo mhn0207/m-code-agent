@@ -4,8 +4,11 @@ from contextvars import ContextVar
 from glob import iglob
 from pathlib import Path
 
+from ..settings import WORKSPACE
+
+
 # cwd 是运行命令时所在的目录。从项目根目录运行 main.py 时，这里就是项目目录。
-WORKDIR = Path.cwd().resolve()
+WORKDIR = WORKSPACE
 _tool_workspace: ContextVar[Path | None] = ContextVar("tool_workspace", default=None)
 
 

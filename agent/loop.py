@@ -11,18 +11,35 @@ from .compact import (
 from .config import FALLBACK_MODEL, MODEL, client
 from .cron import CRON_TOOLS, CronScheduler
 from .hooks import pre_tool_use, trigger_hooks
-from .mcp import MCPRegistry
+from .mcp import CONNECT_MCP_TOOL, ENABLED_SERVERS, MCPRegistry
 from .memory import MemoryStore, inject_memories, turn_dialogue
 from .prompt import get_system_prompt, update_context
 from .recovery import CONTINUATION_PROMPT, MAX_RECOVERY_RETRIES, RecoveryState, api_status, request_message
+from .settings import FEATURES, SETTINGS, select_tools
 from .team import TEAM_TOOLS, AgentTeam
 from .tools import TOOL_HANDLERS, TOOLS
+from .tools.bash import TOOL as BASH_TOOL
 from .tools.files import WORKDIR
+from .tools.tasks import TASK_TOOLS
 from .worktrees import WORKTREE_HANDLERS, WORKTREE_TOOLS
 
 
 logger = logging.getLogger(__name__)
-memory_store = MemoryStore(WORKDIR / ".memory")
+memory_store = MemoryStore(WORKDIR / SETTINGS["paths"]["memory"]) if FEATURES["memory"] else None
+_MAIN_TOOL_NAMES = {
+    tool["name"] for tool in select_tools([*TOOLS, *WORKTREE_TOOLS, *CRON_TOOLS, *TEAM_TOOLS, CONNECT_MCP_TOOL], "main")
+}
+_FEATURE_TOOLS = {
+    "compaction": {"compact"},
+    "todos": {"todo_write"},
+    "skills": {"load_skill"},
+    "tasks": {tool["name"] for tool in [*TASK_TOOLS, *WORKTREE_TOOLS]},
+    "worktrees": set(WORKTREE_HANDLERS),
+}
+for _feature, _names in _FEATURE_TOOLS.items():
+    if not FEATURES[_feature]:
+        _MAIN_TOOL_NAMES.difference_update(_names)
+MCP_ENABLED = bool(ENABLED_SERVERS) and "connect_mcp" in _MAIN_TOOL_NAMES
 
 
 def summarize_history(transcript: str) -> str:
@@ -36,7 +53,7 @@ def summarize_history(transcript: str) -> str:
             "permission decisions, key findings, changed files, and remaining work."
         ),
         messages=[{"role": "user", "content": transcript}],
-        max_tokens=2000,
+        max_tokens=SETTINGS["model"]["summary_max_tokens"],
     )
     return "\n".join(block.text for block in response.content if block.type == "text")
 
@@ -61,10 +78,18 @@ def agent_loop(
     # 例如问「有哪些 Python 文件」，模型可能先请求 glob，收到文件列表后才写最终回答。
     if compaction is None:
         compaction = Compaction(messages)
-    if background is None:
+    if not FEATURES["background"]:
+        background = None
+    elif background is None:
         background = BackgroundTasks()
-    if mcp is None:
+    if not MCP_ENABLED:
+        mcp = None
+    elif mcp is None:
         mcp = MCPRegistry()
+    if not FEATURES["scheduler"]:
+        scheduler = None
+    if not FEATURES["team"]:
+        team = None
     builtin_handlers = {**TOOL_HANDLERS, **WORKTREE_HANDLERS}
     builtin_tools = [*TOOLS, *WORKTREE_TOOLS]
     if scheduler is not None:
@@ -85,6 +110,10 @@ def agent_loop(
             "review_plan": team.review_plan,
         })
         builtin_tools.extend(TEAM_TOOLS)
+    builtin_tools = [
+        BASH_TOOL if tool["name"] == "bash" and background is None else tool
+        for tool in builtin_tools if tool["name"] in _MAIN_TOOL_NAMES
+    ]
     if scheduled:
         job = scheduler.take_due_job() if scheduler is not None else None
         if job is None:
@@ -99,13 +128,15 @@ def agent_loop(
     user_message = messages[-1] if messages else None
     dialogue = None
     memory_text = ""
-    catalog = memory_store.list_memory_files()
-    # s09 每轮先同步一次索引。s10 组装系统提示词时读磁盘上的索引文件。
-    memory_store.read_index(catalog)
-    memory_index = memory_store.directory / "MEMORY.md"
-    if user_message and user_message["role"] == "user" and isinstance(user_message["content"], str):
-        dialogue = turn_dialogue(compaction.transcript, user_message)
-        memory_text = memory_store.load_memories(query_memory, dialogue, catalog)
+    memory_index = None
+    if memory_store is not None:
+        catalog = memory_store.list_memory_files()
+        # s09 每轮先同步一次索引。s10 组装系统提示词时读磁盘上的索引文件。
+        memory_store.read_index(catalog)
+        memory_index = memory_store.directory / "MEMORY.md"
+        if user_message and user_message["role"] == "user" and isinstance(user_message["content"], str):
+            dialogue = turn_dialogue(compaction.transcript, user_message)
+            memory_text = memory_store.load_memories(query_memory, dialogue, catalog)
 
     rounds_since_todo = 0
     recovery = RecoveryState(MODEL, FALLBACK_MODEL)
@@ -114,7 +145,7 @@ def agent_loop(
     request_client = client.with_options(max_retries=0)
     while True:
         # 先领取已经完成的命令和队友消息。后台命令还在运行时，主循环直接准备本次请求。
-        notifications = background.collect_background_results()
+        notifications = background.collect_background_results() if background is not None else []
         if team is not None:
             team.service_next_tool_request()
             inbox = team.inbox_notification()
@@ -123,13 +154,13 @@ def agent_loop(
 
         # 先保存最新一批大结果，再裁中间消息、缩短旧工具结果。
         # 落盘要放在最前面，替换结果后就只能从当前历史里拿到预览或占位提示。
-        messages[:] = tool_result_budget(messages)
-        messages[:] = snip_compact(messages)
-        messages[:] = micro_compact(messages)
-        # 三步都是本地处理。处理完仍超阈值，才额外请求一次摘要。
-        # 常规摘要失败时，下面仍会用这份经过本地处理的历史请求模型。
-        if estimate_token_count(messages) > TOKEN_THRESHOLD:
-            compaction.compact_history(messages, summarize_history)
+        if FEATURES["compaction"]:
+            messages[:] = tool_result_budget(messages)
+            messages[:] = snip_compact(messages)
+            messages[:] = micro_compact(messages)
+            # 三步都是本地处理。处理完仍超阈值，才额外请求一次摘要。
+            if estimate_token_count(messages) > TOKEN_THRESHOLD:
+                compaction.compact_history(messages, summarize_history)
 
         # 新到的通知在裁剪旧历史后附上，确保本次模型看到原文。
         if notifications:
@@ -141,15 +172,22 @@ def agent_loop(
                 messages[-2:] = [{**previous, "content": [*previous["content"], *notifications]}]
 
         # 只有循环准备继续请求模型时才发提醒。上一轮的 tool_result 已经写进历史。
-        if rounds_since_todo >= 3 and messages:
+        if (
+            "todo_write" in _MAIN_TOOL_NAMES
+            and rounds_since_todo >= SETTINGS["cli"]["todo_reminder_rounds"]
+            and messages
+        ):
             compaction.record(messages, {"role": "user", "content": "<reminder>Update your todos.</reminder>"})
             rounds_since_todo = 0
 
         # messages 带着之前的对话和工具结果。tools 告诉模型有哪些工具、各自接受哪些参数。
         # max_tokens 限制本次回复的长度，token 是模型处理文本的单位。
         # 每次请求前取当前状态。工具运行后索引可能已经变化；状态相同则复用上次拼好的字符串。
-        request_tools, handlers = mcp.assemble_tool_pool(builtin_tools, builtin_handlers)
-        context = update_context(request_tools, memory_index, mcp.connected_servers)
+        request_tools, handlers = builtin_tools, builtin_handlers
+        if mcp is not None:
+            request_tools, handlers = mcp.assemble_tool_pool(builtin_tools, builtin_handlers)
+        tool_names = {tool["name"] for tool in request_tools}
+        context = update_context(request_tools, memory_index, mcp.connected_servers if mcp is not None else ())
         request = dict(
             system=get_system_prompt(context),
             messages=inject_memories(messages, user_message, memory_text),
@@ -162,7 +200,7 @@ def agent_loop(
             # 这里只包模型请求，保留回溯方便定位，CLI 仍可以接收下一条输入。
             if isinstance(exc, APIStatusError) and is_context_size_error(exc):
                 # 沿用 s08 的存档和应急摘要。下一次循环用新历史重建模型请求，最多压缩一次。
-                if not recovery.reactive_attempted:
+                if FEATURES["compaction"] and not recovery.reactive_attempted:
                     recovery.reactive_attempted = True
                     if compaction.reactive_compact(messages, summarize_history):
                         continue
@@ -213,7 +251,7 @@ def agent_loop(
                 continue
             # 工具和 Stop 回调都处理完，用户这一轮才真正结束。
             # 这里提取和整理产生的新索引，会在主 Agent 下次请求模型时读到。
-            if dialogue is not None and not scheduled:
+            if memory_store is not None and dialogue is not None and not scheduled:
                 memory_store.extract_memories(query_memory, dialogue)
                 memory_store.consolidate_memories(query_memory)
             if team is not None:
@@ -229,17 +267,27 @@ def agent_loop(
         results = []
         compact_requests = []
         for block in tool_calls:
-            requires_confirmation = block.name in handlers and mcp.requires_confirmation(block.name)
-            denial_reason = pre_tool_use(block, reason="MCP 工具可能删除数据" if requires_confirmation else None)
-            is_compact = denial_reason is None and block.name == "compact"
-            if denial_reason is not None:
+            available = block.name in tool_names
+            background_disabled = (
+                block.name == "bash" and background is None and block.input.get("run_in_background") is True
+            )
+            requires_confirmation = mcp is not None and mcp.requires_confirmation(block.name)
+            denial_reason = pre_tool_use(
+                block, reason="MCP 工具可能删除数据" if requires_confirmation else None,
+            ) if available and not background_disabled else None
+            is_compact = available and denial_reason is None and block.name == "compact"
+            if not available:
+                output = f"Error: Tool unavailable: {block.name}"
+            elif denial_reason is not None:
                 output = f"Permission denied: {denial_reason}"
             elif is_compact:
                 # 先收齐同一批调用的结果，再压缩。否则这批工具请求会过早从历史中消失。
                 output = "History compaction requested."
             elif block.name == "bash" and not isinstance(block.input.get("run_in_background", False), bool):
                 output = "Error: run_in_background must be a boolean"
-            elif should_run_background(block.name, block.input):
+            elif background_disabled:
+                output = "Error: Background commands are disabled"
+            elif background is not None and should_run_background(block.name, block.input):
                 # 本次 tool_use 先收到启动回执。真实输出和 PostToolUse 在任务完成时处理。
                 output = background.start_background_task(block)
             else:
@@ -266,7 +314,7 @@ def agent_loop(
                 if handler is not None:
                     trigger_hooks("PostToolUse", block, output)
             # 拒绝、失败和成功都按原调用 ID 回传，后续裁剪也保留请求和结果边界。
-            logger.info("[工具输出预览] %s", output[:200])
+            logger.info("[工具输出预览] %s", output[:SETTINGS["logging"]["tool_preview_chars"]])
             results.append({"type": "tool_result", "tool_use_id": block.id, "content": output})
             if is_compact:
                 compact_requests.append((block, results[-1]))

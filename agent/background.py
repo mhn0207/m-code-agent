@@ -7,11 +7,14 @@ from threading import Thread
 from xml.sax.saxutils import escape
 
 from .hooks import trigger_hooks
+from .settings import SETTINGS
 from .tools.bash import run_background_bash
 
 
 logger = logging.getLogger(__name__)
-SLOW_COMMAND_WORDS = re.compile(r"\b(?:install|build|test|deploy|compile|pytest|make)\b", re.IGNORECASE)
+_keywords = "|".join(re.escape(word) for word in SETTINGS["shell"]["background_keywords"])
+SLOW_COMMAND_WORDS = re.compile(rf"\b(?:{_keywords})\b", re.IGNORECASE) if _keywords else None
+PREVIEW_CHARS = SETTINGS["shell"]["background_preview_chars"]
 
 
 def should_run_background(tool_name: str, tool_input: dict) -> bool:
@@ -20,7 +23,7 @@ def should_run_background(tool_name: str, tool_input: dict) -> bool:
     # 显式给 false 时也要尊重它。只有没传这个参数，才用关键词猜命令可能比较慢。
     if "run_in_background" in tool_input:
         return tool_input["run_in_background"] is True
-    return SLOW_COMMAND_WORDS.search(tool_input["command"]) is not None
+    return SLOW_COMMAND_WORDS is not None and SLOW_COMMAND_WORDS.search(tool_input["command"]) is not None
 
 
 class BackgroundTasks:
@@ -59,7 +62,8 @@ class BackgroundTasks:
                 return notifications
             # 拿到真实输出后才触发 PostToolUse。回调仍由主线程执行。
             trigger_hooks("PostToolUse", block, output)
-            logger.info("[后台任务] %s 结束，输出预览 %s", bg_id, output[:200])
+            preview = output[:PREVIEW_CHARS]
+            logger.info("[后台任务] %s 结束，输出预览 %s", bg_id, preview)
             notifications.append({
                 "type": "text",
                 "text": (
@@ -67,7 +71,7 @@ class BackgroundTasks:
                     f"  <task_id>{bg_id}</task_id>\n"
                     "  <status>completed</status>\n"
                     f"  <command>{escape(block.input['command'])}</command>\n"
-                    f"  <summary>{escape(output[:200])}</summary>\n"
+                    f"  <summary>{escape(preview)}</summary>\n"
                     "</task_notification>"
                 ),
             })

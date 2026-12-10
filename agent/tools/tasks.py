@@ -9,11 +9,12 @@ from pathlib import Path
 from time import time
 from uuid import uuid4
 
+from ..settings import SETTINGS
 from ..storage import atomic_write, file_lock
 from .files import WORKDIR
 
 
-TASK_DIR = WORKDIR / ".tasks"
+TASK_DIR = WORKDIR / SETTINGS["paths"]["tasks"]
 TASK_ID_PATTERN = r"^task_[a-z0-9_]{1,64}$"
 TASK_ID_SCHEMA = {"type": "string", "pattern": TASK_ID_PATTERN, "description": "ID returned by a task tool."}
 
@@ -46,7 +47,7 @@ def _task_path(task_id: str) -> Path:
 @contextmanager
 def _task_lock():
     directory = _local_path(TASK_DIR)
-    directory.mkdir(exist_ok=True)
+    directory.mkdir(parents=True, exist_ok=True)
     # 同一个项目的 CLI 共用这把锁。检查状态和保存必须连在一起，否则两个终端可能同时认领。
     # 用操作系统的文件锁。进程关闭文件或退出时锁会释放，空的 .lock 文件可以继续复用。
     with file_lock(_local_path(directory / ".lock")):

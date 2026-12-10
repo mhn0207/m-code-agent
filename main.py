@@ -14,6 +14,7 @@
 #     pass
 
 import logging
+from contextlib import nullcontext
 from datetime import datetime
 from os import getpid
 from pathlib import Path
@@ -25,26 +26,26 @@ from agent.compact import Compaction
 from agent.console import EXIT_WORDS, ConsoleInput
 from agent.cron import CronScheduler
 from agent.hooks import trigger_hooks
-from agent.loop import agent_loop
+from agent.loop import MCP_ENABLED, agent_loop
 from agent.mcp import MCPRegistry
 from agent.permissions import confirmation_input
+from agent.settings import FEATURES, PROJECT_DIR, SETTINGS
 from agent.team import AgentTeam
 from agent.tools.files import WORKDIR
 
 
 def start_session_log() -> Path:
-    # __file__ 是当前脚本的路径，parent 是脚本所在的项目目录。
-    # exist_ok=True 表示 logs 目录已经存在时可以继续用。
-    log_dir = Path(__file__).resolve().parent / "logs"
-    log_dir.mkdir(exist_ok=True)
+    # 日志目录相对于项目代码目录。已存在的目录可以继续使用。
+    log_dir = PROJECT_DIR / SETTINGS["paths"]["logs"]
+    log_dir.mkdir(parents=True, exist_ok=True)
     # 文件名包含启动时间和进程编号，同一台机器上的多次启动可以各自保存日志。
     started_at = datetime.now().strftime("%Y%m%d-%H%M%S-%f")
     log_path = log_dir / f"agent-{started_at}-{getpid()}.log"
 
     # agent.loop、agent.hooks 等子模块的日志会汇总到 agent 这个记录器。
-    # INFO 表示从普通运行信息开始记录。propagate=False 让日志到这一层为止。
+    # propagate=False 让日志到这一层为止。
     logger = logging.getLogger("agent")
-    logger.setLevel(logging.INFO)
+    logger.setLevel(SETTINGS["logging"]["level"])
     logger.propagate = False
     # FileHandler 决定日志写到哪个文件，Formatter 决定每行长什么样。
     handler = logging.FileHandler(log_path, encoding="utf-8", errors="backslashreplace")
@@ -54,21 +55,21 @@ def start_session_log() -> Path:
     return log_path
 
 
-def run_session(scheduler: CronScheduler, console: ConsoleInput, team: AgentTeam) -> None:
+def run_session(scheduler: CronScheduler | None, console: ConsoleInput, team: AgentTeam | None) -> None:
     # history 是下一次准备交给模型的历史，agent_loop 可以原地缩短它。
     history = []
     # 整个 CLI 会话共用一个 Compaction，原始消息和摘要连续失败次数都在这里累计。
     compaction = Compaction()
     # 下一条用户输入也能收到同一会话里的后台完成通知。
-    background = BackgroundTasks()
-    mcp = MCPRegistry()
+    background = BackgroundTasks() if FEATURES["background"] else None
+    mcp = MCPRegistry() if MCP_ENABLED else None
     while True:
         try:
-            query = console.read_query(timeout=0.2)
+            query = console.read_query(timeout=SETTINGS["cli"]["poll_seconds"])
         except Empty:
-            if team.service_next_tool_request():
+            if team is not None and team.service_next_tool_request():
                 continue
-            if not scheduler.has_due_job():
+            if scheduler is None or not scheduler.has_due_job():
                 continue
             # 手动和定时回合都在主线程执行。Agent 忙时，调度器继续排队，等它空闲再交付。
             print("\n[定时任务] 开始处理。", flush=True)
@@ -87,23 +88,28 @@ def run_session(scheduler: CronScheduler, console: ConsoleInput, team: AgentTeam
         print()
 
 
-if __name__ == "__main__":
+def main() -> None:
     log_path = start_session_log()
     print("Agent Loop")
     print(f"日志文件 {log_path}")
     print("输入问题，回车发送。输入 q 退出。\n")
-    scheduler = CronScheduler(WORKDIR / ".scheduled_tasks.json")
+    scheduler = CronScheduler(WORKDIR / SETTINGS["paths"]["scheduled_tasks"]) if FEATURES["scheduler"] else None
     console = ConsoleInput()
     # 每个 CLI 会话用不同的邮箱目录，另一终端的 Lead 不会消费这组队友的消息。
-    team = AgentTeam(WORKDIR / ".mailboxes" / uuid4().hex)
+    team = AgentTeam(WORKDIR / SETTINGS["paths"]["mailboxes"] / uuid4().hex) if FEATURES["team"] else None
     token = confirmation_input.set(console.confirm)
     try:
-        with scheduler.running():
-            if scheduler.durable_error:
+        with scheduler.running() if scheduler is not None else nullcontext():
+            if scheduler is not None and scheduler.durable_error:
                 print(f"持久定时任务暂不可用：{scheduler.durable_error}")
             run_session(scheduler, console, team)
     except KeyboardInterrupt:
         pass
     finally:
-        team.close()
+        if team is not None:
+            team.close()
         confirmation_input.reset(token)
+
+
+if __name__ == "__main__":
+    main()

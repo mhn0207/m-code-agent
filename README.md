@@ -137,7 +137,9 @@ Lead 可以先创建任务，再用 `create_worktree(name, task_id)` 从当前 G
 
 ## 配置
 
-在 `.env` 中填写：
+项目根目录的 [config.yaml](config.yaml) 收录运行默认值、数据路径和功能开关。修改后重新启动 CLI。命令的确认规则、危险命令拒绝规则和工作目录边界仍由代码执行。
+
+保留现有 `.env` 即可继续运行。
 
 | 变量 | 说明 |
 |---|---|
@@ -146,4 +148,29 @@ Lead 可以先创建任务，再用 `create_worktree(name, task_id)` 从当前 G
 | `ANTHROPIC_BASE_URL` | 可选，自建代理地址 |
 | `FALLBACK_MODEL_ID` | 可选，在同一 API 地址可用的备用模型 ID |
 
-`.env` 含密钥，已加入 `.gitignore`，不会提交。
+`.env` 含密钥，已加入 `.gitignore`。同名环境变量继续由 `.env` 优先覆盖，最终环境变量优先于 YAML 的 `model.id`、`model.base_url` 和 `model.fallback_id`。
+
+可以直接编辑 `config.yaml`，也可以在仓库根目录创建 Git 忽略的 `config.local.yaml`，只填写要覆盖的字段。例如，让 `bash` 保持同步执行，关闭定时调度，并禁止队友写文件。
+
+```yaml
+features:
+  background: false
+  scheduler: false
+tools:
+  teammate_disabled: [write_file]
+```
+
+PowerShell 启动时用环境变量选择覆盖文件。相对路径从当前目录解析，合并时列表整项替换。
+
+```powershell
+$env:M_AGENT_CONFIG = 'config.local.yaml'
+python main.py
+```
+
+- `features` 控制功能及其工具。关闭后台执行后，`bash` 默认同步执行，明确要求后台执行的调用会收到错误。关闭压缩会跳过预处理、摘要和上下文超长时的补救压缩。
+- `tools.*_disabled` 按角色关闭内置工具。关闭的工具会从请求和提示词里移除，模型仍发出同名调用时会收到工具不可用的结果。
+- `hooks.enabled` 选择日志回调。填写 `[]` 可停用这些回调，工具权限确认仍会执行。
+- `mcp.enabled_servers` 选择可连接的内置服务。当前只有模拟服务 `docs`，填写 `[]` 会移除 `connect_mcp`。
+- `features.tasks: false` 同时停用 worktree 管理和队友任务板认领。单独关闭 worktree 时，队友会跳过已绑定 worktree 的任务。关闭记忆或调度会停止访问相应数据，重新开启后可继续使用原数据。
+- `paths.logs` 相对于代码目录，其余数据路径相对于 CLI 的启动目录。默认路径和文件格式沿用现有定义。自定义路径时，要继续使用旧数据，可选择原位置或先把相关数据迁到新位置。已有 worktree 的路径还记录在 Git 中。
+- `prompts` 指向代码目录内的主 Agent 和子 Agent 身份模板。子 Agent 模板支持 `{workspace}`，工具、技能、记忆和 MCP 的当前状态仍由代码拼入主 Agent 的提示词。

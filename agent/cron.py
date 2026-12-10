@@ -11,6 +11,7 @@ from pathlib import Path
 from threading import Event, Lock, Thread
 from uuid import uuid4
 
+from .settings import SETTINGS
 from .storage import atomic_write, file_lock
 
 
@@ -98,6 +99,7 @@ class CronScheduler:
                 if self.path.resolve() != self.path or lock_path.resolve() != lock_path:
                     raise ValueError("Unexpected scheduled task file path")
                 # 同一项目只有一个 CLI 负责持久任务，避免两个终端同时触发或覆盖保存文件。
+                self.path.parent.mkdir(parents=True, exist_ok=True)
                 stack.enter_context(file_lock(lock_path, blocking=False))
                 self._load_durable_jobs()
             except (OSError, ValueError, RuntimeError) as exc:
@@ -195,8 +197,8 @@ class CronScheduler:
         return f"Cancelled {job_id}"
 
     def _watch(self, stop: Event) -> None:
-        # wait(1) 每秒唤醒一次，也允许 CLI 退出时立即停止等待。
-        while not stop.wait(1):
+        # 等待下次检查，也允许 CLI 退出时立即唤醒。
+        while not stop.wait(SETTINGS["scheduler"]["poll_seconds"]):
             self._enqueue_due(datetime.now())
 
     def _enqueue_due(self, now: datetime) -> None:

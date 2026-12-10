@@ -11,6 +11,7 @@ from time import monotonic, time
 
 from .compact import micro_compact, snip_compact
 from .hooks import trigger_hooks
+from .settings import FEATURES, SETTINGS, select_tools
 from .team_protocols import (
     REQUEST_PLAN_TOOL, REQUEST_SHUTDOWN_TOOL, REQUEST_TYPES, RESPONSE_TYPES, REVIEW_PLAN_TOOL, SUBMIT_PLAN_TOOL,
     TeamProtocols,
@@ -24,9 +25,9 @@ from .worktrees import check_task_workspace, worktree_path
 
 logger = logging.getLogger(__name__)
 LEAD = "lead"
-MAX_TEAMMATE_ROUNDS = 10
-IDLE_POLL_INTERVAL = 5
-IDLE_TIMEOUT = 60
+MAX_TEAMMATE_ROUNDS = SETTINGS["team"]["max_rounds"]
+IDLE_POLL_INTERVAL = SETTINGS["team"]["idle_poll_seconds"]
+IDLE_TIMEOUT = SETTINGS["team"]["idle_timeout_seconds"]
 AGENT_NAME = r"[a-z][a-z0-9_-]{0,31}"
 WINDOWS_DEVICE = r"(?:con|prn|aux|nul|com[1-9]|lpt[1-9])"
 
@@ -124,9 +125,18 @@ TEAMMATE_TOOLS += [SEND_TOOL, SUBMIT_PLAN_TOOL]
 TEAMMATE_TOOLS += [tool for tool in TASK_TOOLS if tool["name"] in {"list_tasks", "complete_task"}]
 TEAMMATE_TOOLS.append({
     "name": "claim_task",
-    "description": "Claim a ready task as yourself. Use complete_task when the work is done.",
+    "description": "Claim a ready task as yourself." + (
+        " Use complete_task when the work is done." if "complete_task" not in SETTINGS["tools"]["teammate_disabled"] else ""
+    ),
     "input_schema": {"type": "object", "properties": {"task_id": TASK_ID_SCHEMA}, "required": ["task_id"]},
 })
+_TASK_TOOL_NAMES = {"list_tasks", "claim_task", "complete_task"}
+TEAMMATE_TOOLS = [
+    tool for tool in select_tools(TEAMMATE_TOOLS, "teammate")
+    if FEATURES["tasks"] or tool["name"] not in _TASK_TOOL_NAMES
+]
+_TEAMMATE_TOOL_NAMES = frozenset(tool["name"] for tool in TEAMMATE_TOOLS)
+_AUTO_CLAIM = {"claim_task", "complete_task"} <= _TEAMMATE_TOOL_NAMES
 
 
 @dataclass
@@ -305,6 +315,8 @@ class AgentTeam:
         return True
 
     def _run_tool(self, name: str, block, work: TeammateWork) -> str:
+        if block.name not in _TEAMMATE_TOOL_NAMES:
+            return f"Error: Tool unavailable to teammate: {block.name}"
         workspace = work.workspace
         if block.name in {"bash", "write_file"}:
             # 队友把需要终端协调的请求交给 Lead，等待自己的回执。其它队友仍可继续。
@@ -401,13 +413,19 @@ class AgentTeam:
     def _teammate_loop(self, name: str, role: str, prompt: str) -> None:
         from .config import SUB_SYSTEM
 
-        system = (
-            f"{SUB_SYSTEM}\nYou are teammate {name}. Your assigned role is {role}. "
-            "Read team inbox messages for coordination. The lead can assign work and ready board tasks can be claimed. "
-            "Call complete_task only after finishing all file operations for your current task. "
-            "Use send_message to communicate with the lead and teammates. "
-            "When asked for a plan, use submit_plan and wait for the lead's decision before acting on it."
-        )
+        instructions = [
+            f"{SUB_SYSTEM}\nYou are teammate {name}. Your assigned role is {role}.",
+            "Read team inbox messages for coordination.",
+        ]
+        if "claim_task" in _TEAMMATE_TOOL_NAMES:
+            instructions.append("The lead can assign work and ready board tasks can be claimed.")
+        if "complete_task" in _TEAMMATE_TOOL_NAMES:
+            instructions.append("Call complete_task only after finishing all file operations for your current task.")
+        if "send_message" in _TEAMMATE_TOOL_NAMES:
+            instructions.append("Use send_message to communicate with the lead and teammates.")
+        if "submit_plan" in _TEAMMATE_TOOL_NAMES:
+            instructions.append("When asked for a plan, use submit_plan and wait for the lead's decision before acting on it.")
+        system = " ".join(instructions)
         messages = [{"role": "user", "content": prompt}]
         work = TeammateWork()
         while not self._closed.is_set():
@@ -434,7 +452,7 @@ class AgentTeam:
                     for state in self.protocols.requests.values()
                 )
             task = None
-            if not awaiting_review and work.task is None and not self._closed.is_set():
+            if _AUTO_CLAIM and not awaiting_review and work.task is None and not self._closed.is_set():
                 try:
                     task = claim_next_task(name, check_task_workspace)
                 except (OSError, TypeError, ValueError):
@@ -460,11 +478,13 @@ class AgentTeam:
                 return None
             self._append_inbox(messages, inbox)
             # s08 只裁剪消息列表。每次请求都重新带同一份身份和角色，不依赖历史里是否还有原话。
-            messages[:] = micro_compact(snip_compact(messages))
+            if FEATURES["compaction"]:
+                messages[:] = micro_compact(snip_compact(messages))
             workspace = work.workspace
             current_system = f"{system}\nCurrent task worktree: {workspace}" if workspace else system
             response = client.messages.create(
-                model=MODEL, system=current_system, messages=messages, tools=TEAMMATE_TOOLS, max_tokens=8000,
+                model=MODEL, system=current_system, messages=messages, tools=TEAMMATE_TOOLS,
+                max_tokens=SETTINGS["model"]["teammate_max_tokens"],
             )
             if response.stop_reason == "max_tokens":
                 return "Error: Teammate response was truncated before it could finish."

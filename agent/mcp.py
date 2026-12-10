@@ -5,6 +5,8 @@ import re
 from collections.abc import Callable
 from functools import partial
 
+from .settings import FEATURES, SETTINGS, validate_names
+
 
 logger = logging.getLogger(__name__)
 DISALLOWED_NAME_CHARS = re.compile(r"[^a-zA-Z0-9_-]")
@@ -70,9 +72,13 @@ def _mock_docs() -> MCPClient:
 
 
 MOCK_SERVERS = {"docs": _mock_docs}
+_enabled_servers = SETTINGS["mcp"]["enabled_servers"]
+validate_names("mcp.enabled_servers", _enabled_servers, MOCK_SERVERS)
+ENABLED_SERVERS = {name: MOCK_SERVERS[name] for name in _enabled_servers} if FEATURES["mcp"] else {}
+_available = ", ".join(ENABLED_SERVERS)
 CONNECT_MCP_TOOL = {
     "name": "connect_mcp",
-    "description": "Connect a mock MCP server and discover its tools. Available server: docs.",
+    "description": f"Connect a mock MCP server and discover its tools. Available server: {_available}.",
     "input_schema": {"type": "object", "properties": {"name": {"type": "string"}}, "required": ["name"]},
 }
 
@@ -93,11 +99,11 @@ class MCPRegistry:
         return tuple(self._servers)
 
     def connect_mcp(self, name: str) -> str:
-        if not isinstance(name, str) or name not in MOCK_SERVERS:
-            return f"MCP error: unknown server '{name}'. Available: {', '.join(MOCK_SERVERS)}"
+        if not isinstance(name, str) or name not in ENABLED_SERVERS:
+            return f"MCP error: unknown server '{name}'. Available: {_available or '(none)'}"
         if name in self._servers:
             return f"MCP server '{name}' already connected"
-        client = MOCK_SERVERS[name]()
+        client = ENABLED_SERVERS[name]()
         # 先检查整批规范化后的名称。两个不同原名可能变成同一个名字，连接失败时不留半套工具。
         discovered, handlers, destructive = {}, {}, set()
         for tool in client.tools:

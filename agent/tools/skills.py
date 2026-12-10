@@ -1,9 +1,10 @@
 import yaml
 
+from ..settings import FEATURES, SETTINGS
 from .files import WORKDIR
 
 
-SKILLS_DIR = WORKDIR / "skills"
+SKILLS_DIR = WORKDIR / SETTINGS["paths"]["skills"]
 SKILL_REGISTRY: dict[str, dict[str, str]] = {}
 
 TOOL = {
@@ -72,4 +73,5 @@ def load_skill(name: str) -> str:
     return skill["content"] if skill else f"Skill not found: {name}"
 
 
-_scan_skills()
+if FEATURES["skills"] and "load_skill" not in SETTINGS["tools"]["main_disabled"]:
+    _scan_skills()

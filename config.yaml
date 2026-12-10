@@ -1,0 +1,110 @@
+# 日常设置。修改后重新启动 CLI 生效。认证信息继续使用 .env。
+model:
+  id: ""                    # 可选，现有 MODEL_ID 优先
+  fallback_id: ""           # 可选，现有 FALLBACK_MODEL_ID 优先
+  base_url: ""              # 可选，现有 ANTHROPIC_BASE_URL 优先
+  main_max_tokens: 8000
+  escalated_max_tokens: 64000 # 与 main_max_tokens 相同时，截断后直接续写
+  subagent_max_tokens: 8000
+  teammate_max_tokens: 8000
+  summary_max_tokens: 2000
+
+recovery:
+  max_retries: 10           # 首次请求之外的重试次数
+  base_delay_ms: 500
+  max_delay_ms: 32000
+  max_continuations: 3
+  overloads_before_fallback: 3
+
+compaction:
+  token_threshold: 50000
+  tool_result_budget_bytes: 200000
+  tool_result_preview_chars: 2000
+  max_messages: 50
+  keep_recent_tool_results: 3
+  old_tool_result_max_chars: 120
+  max_summary_failures: 3
+  reactive_keep_tail_messages: 5
+  reactive_source_max_chars: 24000
+
+memory:
+  max_relevant_entries: 5
+  max_extracted_entries: 5
+  consolidate_threshold: 10
+  max_body_chars: 3000
+  recent_dialogue_messages: 9
+  recent_dialogue_max_chars: 400
+  latest_user_max_chars: 8000
+  selection_max_tokens: 200
+  extraction_max_tokens: 1600
+  consolidation_max_tokens: 2000
+
+shell:
+  foreground_timeout_seconds: 120
+  background_timeout_seconds: 900
+  output_max_chars: 50000
+  background_preview_chars: 200
+  background_keywords: [install, build, test, deploy, compile, pytest, make]
+  git_timeout_seconds: 60
+
+subagent:
+  max_rounds: 30
+
+team:
+  max_rounds: 10
+  idle_poll_seconds: 5
+  idle_timeout_seconds: 60
+
+scheduler:
+  poll_seconds: 1
+
+cli:
+  poll_seconds: 0.2
+  todo_reminder_rounds: 3
+
+logging:
+  level: INFO
+  tool_preview_chars: 200
+  large_output_warning_chars: 100000
+
+paths:
+  # 日志相对于项目代码目录，其余相对于启动 CLI 时的工作目录。
+  logs: logs
+  memory: .memory
+  tasks: .tasks
+  worktrees: .worktrees
+  mailboxes: .mailboxes
+  scheduled_tasks: .scheduled_tasks.json
+  skills: skills
+  transcripts: .transcripts
+  tool_results: .task_outputs/tool-results
+
+features:
+  background: true
+  compaction: true
+  memory: true
+  scheduler: true
+  team: true
+  skills: true
+  todos: true
+  tasks: true
+  worktrees: true
+  mcp: true
+
+tools:
+  # 填对应角色已注册的内置工具名，例如 main_disabled: [bash, task]。
+  main_disabled: []
+  subagent_disabled: []
+  teammate_disabled: []
+
+hooks:
+  # 日志 Hook 可以移除。工具权限检查会始终运行。
+  enabled: [prompt_log_hook, tool_log_hook, large_output_hook, summary_hook]
+
+mcp:
+  enabled_servers: [docs]    # 当前内置服务为进程内模拟服务
+
+prompts:
+  # 相对于项目代码目录。动态工具、记忆和团队状态仍由 Python 注入。
+  main: prompts/main.txt
+  subagent: prompts/subagent.txt

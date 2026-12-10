@@ -5,6 +5,7 @@ import subprocess
 from pathlib import Path
 from time import time
 
+from .settings import FEATURES, SETTINGS
 from .tools import tasks
 from .tools.files import WORKDIR
 
@@ -16,7 +17,7 @@ def worktree_path(name: str) -> Path:
         or re.fullmatch(r"(?i:con|prn|aux|nul|com[1-9]|lpt[1-9])", name.split(".")[0])
     ):
         raise ValueError(f"Invalid worktree name: {name}")
-    path = WORKDIR / ".worktrees" / name
+    path = WORKDIR / SETTINGS["paths"]["worktrees"] / name
     # 拒绝目录链接和路径别名，Git 的创建和删除目标都必须留在项目的 .worktrees 下。
     if path.resolve() != path:
         raise ValueError(f"Unexpected worktree path: {path}")
@@ -26,7 +27,7 @@ def worktree_path(name: str) -> Path:
 def _git(*args: str, cwd: Path | None = None) -> str:
     result = subprocess.run(
         ["git", *args], cwd=cwd if cwd is not None else WORKDIR, stdin=subprocess.DEVNULL,
-        capture_output=True, encoding="utf-8", errors="replace", timeout=60,
+        capture_output=True, encoding="utf-8", errors="replace", timeout=SETTINGS["shell"]["git_timeout_seconds"],
     )
     if result.returncode:
         raise ValueError(f"Git: {result.stderr.strip() or result.stdout.strip() or result.returncode}")
@@ -48,6 +49,8 @@ def _registered_path(name: str) -> Path:
 
 def check_task_workspace(task: tasks.Task) -> str | None:
     if task.worktree:
+        if not FEATURES["worktrees"]:
+            return f"Error: Task {task.id} requires its worktree, but worktrees are disabled"
         try:
             _registered_path(task.worktree)
         except (OSError, ValueError, subprocess.TimeoutExpired) as exc:
@@ -88,7 +91,7 @@ def create_worktree(name: str, task_id: str = "") -> str:
             task = tasks._load_task(task_id) if task_id else None
             if task is not None and (task.status != "pending" or task.owner or task.worktree):
                 return f"Error: Task {task_id} must be pending, unowned and unbound"
-            path.parent.mkdir(exist_ok=True)
+            path.parent.mkdir(parents=True, exist_ok=True)
             _git("worktree", "add", "-b", f"wt/{name}", "--", str(path), "HEAD")
             if task is not None:
                 try:

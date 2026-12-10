@@ -9,16 +9,17 @@ from math import isfinite
 from anthropic import APIStatusError
 
 from .compact import is_context_size_error
+from .settings import SETTINGS
 
 
 logger = logging.getLogger(__name__)
-DEFAULT_MAX_TOKENS = 8_000
-ESCALATED_MAX_TOKENS = 64_000
-MAX_RETRIES = 10
-BASE_DELAY_MS = 500
-MAX_DELAY_MS = 32_000
-MAX_RECOVERY_RETRIES = 3
-OVERLOADS_BEFORE_FALLBACK = 3
+DEFAULT_MAX_TOKENS = SETTINGS["model"]["main_max_tokens"]
+ESCALATED_MAX_TOKENS = SETTINGS["model"]["escalated_max_tokens"]
+MAX_RETRIES = SETTINGS["recovery"]["max_retries"]
+BASE_DELAY_MS = SETTINGS["recovery"]["base_delay_ms"]
+MAX_DELAY_MS = SETTINGS["recovery"]["max_delay_ms"]
+MAX_RECOVERY_RETRIES = SETTINGS["recovery"]["max_continuations"]
+OVERLOADS_BEFORE_FALLBACK = SETTINGS["recovery"]["overloads_before_fallback"]
 CONTINUATION_PROMPT = (
     "Output token limit hit. Continue directly from where the answer stopped, without repeating text. "
     "If a tool call was cut off, issue the complete call again."
@@ -68,7 +69,7 @@ def api_status(error: APIStatusError) -> int:
 
 def _send(client, request: dict, state: RecoveryState):
     params = {**request, "model": state.current_model, "max_tokens": state.max_tokens}
-    if state.max_tokens == ESCALATED_MAX_TOKENS:
+    if state.has_escalated and state.max_tokens == ESCALATED_MAX_TOKENS:
         # SDK 会拦截默认配置下预估耗时过长的非流式请求。流式收齐后仍返回同一种 Message。
         with client.messages.stream(**params) as stream:
             return stream.get_final_message()
@@ -76,7 +77,7 @@ def _send(client, request: dict, state: RecoveryState):
 
 
 def with_retry(client, request: dict, state: RecoveryState):
-    # 调用方已关闭 SDK 自动重试。这里的 10 次是首次请求失败后可以再发的次数。
+    # 调用方已关闭 SDK 自动重试。预算只计算首次请求以外的次数。
     for attempt in range(MAX_RETRIES + 1):
         try:
             response = _send(client, request, state)
@@ -103,19 +104,19 @@ def with_retry(client, request: dict, state: RecoveryState):
 
 def request_message(client, request: dict, state: RecoveryState):
     response = with_retry(client, request, state)
-    if response.stop_reason != "max_tokens" or state.has_escalated:
+    if response.stop_reason != "max_tokens" or state.has_escalated or ESCALATED_MAX_TOKENS == DEFAULT_MAX_TOKENS:
         return response
 
-    # 首次截断直接重发同一份请求。这个 8K 片段既不入历史，也不会与重发的答案重复显示。
+    # 首次截断直接提高额度重发。同一请求的首个片段不会进入历史或重复显示。
     state.has_escalated = True
     state.max_tokens = ESCALATED_MAX_TOKENS
     logger.info("[恢复] 首次输出截断，输出上限提高到 %d", state.max_tokens)
     try:
         return with_retry(client, request, state)
     except APIStatusError as exc:
-        # 有些模型或兼容网关拒绝 64K。仅在明确拒绝 max_tokens 参数时，用原片段从 8K 续写。
+        # 仅在接口明确拒绝输出上限时恢复普通额度，用原片段续写。
         if exc.status_code not in (400, 422) or is_context_size_error(exc) or "max_tokens" not in str(exc).lower():
             raise
         state.max_tokens = DEFAULT_MAX_TOKENS
-        logger.warning("[恢复] 当前模型拒绝 64K 输出上限，改用 8K 续写")
+        logger.warning("[恢复] 当前模型拒绝 %d 的输出上限，改用 %d 续写", ESCALATED_MAX_TOKENS, DEFAULT_MAX_TOKENS)
         return response

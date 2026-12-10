@@ -3,8 +3,11 @@ import os
 import re
 import subprocess
 
-FOREGROUND_TIMEOUT = 120
-BACKGROUND_TIMEOUT = 900
+from ..settings import SETTINGS
+
+FOREGROUND_TIMEOUT = SETTINGS["shell"]["foreground_timeout_seconds"]
+BACKGROUND_TIMEOUT = SETTINGS["shell"]["background_timeout_seconds"]
+OUTPUT_MAX_CHARS = SETTINGS["shell"]["output_max_chars"]
 
 # 第一组在整段命令文本里查找指定片段，第二组按 Windows 命令名称匹配。
 DENY_LIST = (
@@ -98,12 +101,12 @@ def _run_bash(command: str, *, background: bool, interactive: bool = True, cwd=N
         r = subprocess.run(command, shell=True, cwd=cwd if cwd is not None else os.getcwd(),
                            stdin=subprocess.DEVNULL if background or not interactive else None,
                            capture_output=True, text=True, timeout=timeout)
-        # 拼接两种输出并去掉首尾空白。最多保留 50,000 个字符，空输出也返回一条提示。
+        # 拼接两种输出并去掉首尾空白。按配置截取输出，空输出也返回一条提示。
         out = (r.stdout + r.stderr).strip()
         if background and r.returncode:
             # 结束通知只表示命令已退出。把非零退出码放在预览开头，模型才能判断失败。
             out = f"Error: Command exited with code {r.returncode}.\n{out}".rstrip()
-        return out[:50000] if out else "(no output)"
+        return out[:OUTPUT_MAX_CHARS] if out else "(no output)"
     except subprocess.TimeoutExpired:
         # 把超时变成工具结果，模型收到后就能知道发生了什么。
         return f"Error: Timeout ({timeout}s)"

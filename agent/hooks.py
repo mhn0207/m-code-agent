@@ -4,6 +4,7 @@ import logging
 from collections.abc import Callable
 
 from .permissions import check_permission, confirmation_reason
+from .settings import SETTINGS, validate_names
 from .tools.files import WORKDIR
 
 
@@ -60,8 +61,9 @@ def permission_hook(block) -> str | None:
 
 def large_output_hook(block, output: str) -> None:
     # len() 计算输出字符串的字符数。这个回调只记录警告，后面仍会按原样回传输出。
-    if len(output) > 100_000:
-        logger.warning("[HOOK] PostToolUse %s 输出超过 100,000 字符", block.name)
+    threshold = SETTINGS["logging"]["large_output_warning_chars"]
+    if len(output) > threshold:
+        logger.warning("[HOOK] PostToolUse %s 输出超过 %s 字符", block.name, f"{threshold:,}")
 
 
 def summary_hook(messages: list) -> None:
@@ -79,10 +81,17 @@ def summary_hook(messages: list) -> None:
     logger.info("[HOOK] Stop 本次会话累计收到 %d 个工具结果", tool_count)
 
 
-# 模块首次导入时会完成下面的登记。这里传函数名，等 trigger_hooks(...) 时才调用函数。
-register_hook("UserPromptSubmit", prompt_log_hook)
-# 先记录工具请求，获准和被拒绝的调用都能在日志里查到。
-register_hook("PreToolUse", tool_log_hook)
-register_hook("PreToolUse", permission_hook)
-register_hook("PostToolUse", large_output_hook)
-register_hook("Stop", summary_hook)
+# 保持执行顺序。权限检查固定注册，日志回调按配置选择。
+_BUILTIN_HOOKS = (
+    ("UserPromptSubmit", prompt_log_hook),
+    ("PreToolUse", tool_log_hook),
+    ("PreToolUse", permission_hook),
+    ("PostToolUse", large_output_hook),
+    ("Stop", summary_hook),
+)
+_enabled_hooks = SETTINGS["hooks"]["enabled"]
+validate_names("hooks.enabled", _enabled_hooks, (callback.__name__ for _, callback in _BUILTIN_HOOKS
+                                               if callback is not permission_hook))
+for _event, _callback in _BUILTIN_HOOKS:
+    if _callback is permission_hook or _callback.__name__ in _enabled_hooks:
+        register_hook(_event, _callback)

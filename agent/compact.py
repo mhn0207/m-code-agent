@@ -7,11 +7,14 @@ from uuid import uuid4
 
 from anthropic import APIError
 
+from .settings import SETTINGS
+
 
 logger = logging.getLogger(__name__)
-TOKEN_THRESHOLD = 50_000
-KEEP_RECENT_TOOL_RESULTS = 3
-MAX_SUMMARY_FAILURES = 3
+COMPACTION = SETTINGS["compaction"]
+TOKEN_THRESHOLD = COMPACTION["token_threshold"]
+KEEP_RECENT_TOOL_RESULTS = COMPACTION["keep_recent_tool_results"]
+MAX_SUMMARY_FAILURES = COMPACTION["max_summary_failures"]
 
 TOOL = {
     "name": "compact",
@@ -51,7 +54,7 @@ def _tail_boundary(messages, start):
     return start
 
 
-def tool_result_budget(messages, max_bytes=200_000):
+def tool_result_budget(messages, max_bytes=COMPACTION["tool_result_budget_bytes"]):
     # 每次只检查最后一条消息里的整批结果。例如一次读两个文件，分别返回 180 KB 和 90 KB，
     # 合计超过 200,000 字节，就先把 180 KB 的结果存到文件里。
     if not messages:
@@ -76,9 +79,10 @@ def tool_result_budget(messages, max_bytes=200_000):
             break
         if text.startswith("<persisted-output "):
             continue
-        # 完整输出写入文件。模型收到的是路径和前 2,000 个字符，需要更多内容时可以再读取。
-        relative = Path(".task_outputs/tool-results") / f"{uuid4().hex}.txt"
-        preview = f'<persisted-output path="{relative.as_posix()}">\n{text[:2000]}\n</persisted-output>'
+        # 完整输出写入文件。模型收到路径和预览，需要更多内容时可以再读取。
+        relative = Path(SETTINGS["paths"]["tool_results"]) / f"{uuid4().hex}.txt"
+        preview_text = text[:COMPACTION["tool_result_preview_chars"]]
+        preview = f'<persisted-output path="{relative.as_posix()}">\n{preview_text}\n</persisted-output>'
         preview_size = len(preview.encode("utf-8"))
         # 路径和标记也占字节。只有预览更短且文件写入成功，才替换原结果。
         if preview_size >= size:
@@ -95,7 +99,7 @@ def tool_result_budget(messages, max_bytes=200_000):
     return [*messages[:-1], {**last, "content": content}]
 
 
-def snip_compact(messages, max_messages=50):
+def snip_compact(messages, max_messages=COMPACTION["max_messages"]):
     if len(messages) <= max_messages:
         return messages
 
@@ -113,7 +117,7 @@ def snip_compact(messages, max_messages=50):
 
 def micro_compact(messages):
     # 最新一批结果可能还没交给模型，整批保留。其余结果仍从后往前数，
-    # 最近 3 个以内的结果也保留，更早的结果只有超过 120 个字符才缩短。
+    # 保留指定数量的新结果，按长度阈值缩短更早的结果。
     compacted = messages.copy()
     seen = 0
     for index in range(len(messages) - 1, -1, -1):
@@ -124,7 +128,7 @@ def micro_compact(messages):
         for block_index, block in reversed(results):
             seen += 1
             text = block.get("content", "")
-            if latest_batch or seen <= KEEP_RECENT_TOOL_RESULTS or len(str(text)) <= 120:
+            if latest_batch or seen <= KEEP_RECENT_TOOL_RESULTS or len(str(text)) <= COMPACTION["old_tool_result_max_chars"]:
                 continue
             replacement = "[Earlier tool result compacted. Re-run if needed.]"
             if isinstance(text, str) and text.startswith("<persisted-output "):
@@ -170,7 +174,7 @@ class Compaction:
 
     def _save_transcript(self) -> bool:
         # 每次存档写一个独立的 JSONL 文件。每行是一条消息，可以按会话顺序逐条读取。
-        path = Path(".transcripts") / f"{uuid4().hex}.jsonl"
+        path = Path(SETTINGS["paths"]["transcripts"]) / f"{uuid4().hex}.jsonl"
         try:
             _write_artifact(path, "".join(f"{_json(message)}\n" for message in self.transcript))
         except (OSError, ValueError) as exc:
@@ -180,7 +184,7 @@ class Compaction:
         return True
 
     def _summary(self, source, summarize):
-        # 空摘要和 API 错误都算失败。成功一次就清零，连续失败 3 次后本会话跳过摘要请求。
+        # 空摘要和 API 错误都算失败。成功一次就清零，达到连续失败上限后本会话跳过摘要请求。
         if self.summary_failures >= MAX_SUMMARY_FAILURES:
             return ""
         try:
@@ -208,13 +212,16 @@ class Compaction:
     def reactive_compact(self, messages, summarize) -> bool:
         if not self._save_transcript():
             return False
-        # 能切出尾部时，最近约 5 条直接保留，只总结它们之前的消息。
+        # 能切出尾部时，保留最近几条，只总结它们之前的消息。
         # 如果切口已经退到开头，就把当前历史作为摘要材料，重试时只带摘要。
-        tail_start = _tail_boundary(messages, max(0, len(messages) - 5))
+        tail_start = _tail_boundary(messages, max(0, len(messages) - COMPACTION["reactive_keep_tail_messages"]))
         source = _json(messages[:tail_start] or messages)
-        # 摘要材料超过 24,000 个字符时，只取首尾各一段，避免把同一份超长输入再发一遍。
-        if len(source) > 24_000:
-            source = f"{source[:6000]}\n[Middle omitted]\n{source[-18_000:]}"
+        # 摘要材料超出限额时保留首尾，额度优先分给较新的对话。
+        limit = COMPACTION["reactive_source_max_chars"]
+        if len(source) > limit:
+            head_chars = limit // 4
+            tail_chars = limit - head_chars
+            source = f"{source[:head_chars]}\n[Middle omitted]\n{source[-tail_chars:]}"
         summary = self._summary(source, summarize)
         tail = messages[tail_start:] if tail_start else []
         if not summary:
